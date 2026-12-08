@@ -135,5 +135,86 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(decide(screen), "ask")
 
 
+import datetime as _dt
+import json as _json
+import tempfile as _tempfile
+from pathlib import Path as _Path
+
+OLD = "2020-01-01T00:00:00Z"
+PR_POLICY = dict(POLICY, settle_minutes=3, skip_labels=["wip", "hold"])
+
+
+def pr(**kw):
+    base = {"isDraft": False, "labels": [], "title": "Fix thing", "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN", "updatedAt": OLD,
+            "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+    base.update(kw)
+    return base
+
+
+class PrVerdictTests(unittest.TestCase):
+    def v(self, **kw):
+        return c.pr_verdict(pr(**kw), PR_POLICY)[0]
+
+    def test_ready_merges(self):
+        self.assertEqual(self.v(), "merge")
+
+    def test_no_checks_merges_after_settling(self):
+        self.assertEqual(self.v(statusCheckRollup=[]), "merge")
+
+    def test_failing_checks_go_back_to_session(self):
+        self.assertEqual(self.v(statusCheckRollup=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}]), "fix")
+
+    def test_conflicts_go_back(self):
+        self.assertEqual(self.v(mergeable="CONFLICTING"), "fix")
+
+    def test_pending_checks_wait(self):
+        self.assertEqual(self.v(statusCheckRollup=[{"name": "t", "status": "IN_PROGRESS"}]), "wait")
+
+    def test_status_context_pending_waits(self):
+        self.assertEqual(self.v(statusCheckRollup=[{"context": "ci", "state": "PENDING"}]), "wait")
+
+    def test_unknown_mergeability_waits(self):
+        self.assertEqual(self.v(mergeable="UNKNOWN"), "wait")
+
+    def test_branch_protection_waits(self):
+        self.assertEqual(self.v(mergeStateStatus="BLOCKED"), "wait")
+
+    def test_recent_update_settles(self):
+        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(self.v(updatedAt=now), "wait")
+
+    def test_skips(self):
+        self.assertEqual(self.v(isDraft=True), "skip")
+        self.assertEqual(self.v(labels=[{"name": "WIP"}]), "skip")
+        self.assertEqual(self.v(title="[WIP] stuff"), "skip")
+
+
+class TranscriptTests(unittest.TestCase):
+    def test_finds_only_prs_the_session_created(self):
+        d = _Path(_tempfile.mkdtemp())
+        (d / "proj").mkdir()
+        lines = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "gh pr create --fill"}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "https://github.com/me/app/pull/7\n"}]}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "gh pr list"}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": "https://github.com/org/x/pull/99"}]}},
+        ]
+        (d / "proj" / "sid1.jsonl").write_text("\n".join(_json.dumps(l) for l in lines) + "\n")
+        old = c.CLAUDE_PROJECTS
+        c.CLAUDE_PROJECTS = d
+        try:
+            cache = {}
+            self.assertEqual(c.prs_created_in("sid1", cache), ["me/app#7"])
+            # incremental: a second call reads nothing new and keeps the result
+            self.assertEqual(c.prs_created_in("sid1", cache), ["me/app#7"])
+        finally:
+            c.CLAUDE_PROJECTS = old
+
+
 if __name__ == "__main__":
     unittest.main()

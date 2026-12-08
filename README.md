@@ -9,6 +9,8 @@ Run all your Claude Code sessions from one master session.
 - **Message** them: types an instruction into a session and submits it
 - **Watch** them all, telling you when one finishes or gets stuck
 - **Revive** closed sessions: gives a session you closed a new task (`claude -p --resume`) or reopens it in a new pane
+- **Merge** the PRs your sessions ship once their checks pass, and send failing ones back to the session that opened them
+- **Dashboard**: a live pane inside Claude Code that runs all of this every few seconds. Say "open conductor".
 
 It works through [cmux](https://cmux.dev). It reads each pane's screen and sends keys to it, so it works with sessions that are already running without any changes to them.
 
@@ -26,6 +28,43 @@ $ conductor approve 2
 Approved on 2 surface:19: Create file hello.txt
 ```
 
+## The dashboard
+
+```
+ Conductor                                              updated 11:52:04
+ ● autopilot  ● auto-merge  refresh
+╭──────────────────────────────────────────────────────────────────────╮
+│ Needs you · 1                                                        │
+│ api: auth refactor · bash                                            │
+│   git push origin feature/login                                      │
+│ [ Approve ] [ Deny ]  matches deny pattern \bgit\s+push\b             │
+╰──────────────────────────────────────────────────────────────────────╯
+ Sessions
+ ◆ prompt api: auth refactor                     f3f8a1ad
+ ◐ busy   web: landing page                      e2c8e550
+ ○ idle   docs: changelog                        7db7385d
+
+ Pull requests from these sessions                     checked 11:51:40
+ ↑ app#42  Add login rate limiting               ready
+ … web#18  Hero copy pass                        checks running
+ ✗ api#7   Token refresh                         failing checks: test · asked the session to fix it
+ ✓ app#41  Order hardening                       merged
+
+ Activity
+ 11:50 Approved edit in web: landing page: Create file hero.tsx
+ 11:51 Merged me/app#41 Order hardening
+ a autopilot · m auto-merge · r refresh · y/n answer the top prompt
+```
+
+Open it by asking Claude to "open conductor", or with `/conduct`. While it's open it:
+
+- runs `conductor tick` every 4 seconds
+- **approves** prompts the policy calls safe (when autopilot is on)
+- lists the prompts that **need you**, with Approve/Deny buttons (`y`/`n` for the top one), and sends a desktop notification
+- **merges** the PRs your live sessions shipped once they're ready (when auto-merge is on), and asks the session that opened a failing PR to fix it
+
+Only one session should have the dashboard open at a time.
+
 ## Install
 
 Requirements: macOS or Linux, Python 3.9+, [Claude Code](https://claude.com/claude-code), and [cmux](https://cmux.dev) for controlling panes. Without cmux, `sessions` and `revive` still work.
@@ -37,6 +76,14 @@ cd claude-conductor
 ```
 
 This links `conductor` into `~/.local/bin` and the skill into `~/.claude/skills/conductor`. In any Claude Code session, ask "check on my other sessions" or run `/conductor`.
+
+Then install the dashboard plugin. At the prompt of a Claude Code terminal session:
+
+```
+/plugin install conductor --marketplace TCYTseven/claude-conductor
+```
+
+Answer `y` to add the marketplace, then pick a scope. From a shell: `claude plugin install conductor --marketplace TCYTseven/claude-conductor`. The plugin needs the `conductor` CLI on your PATH.
 
 ## Commands
 
@@ -52,7 +99,10 @@ This links `conductor` into `~/.local/bin` and the skill into `~/.claude/skills/
 | `conductor sessions` | Closed sessions you can revive |
 | `conductor revive <id> "task" [--wait]` | Resume a closed session headlessly with a new task |
 | `conductor revive <id> --open` | Reopen it in a new cmux workspace |
-| `conductor log` | Audit log of every approve, deny, send and revive |
+| `conductor prs [--merge] [--notify]` | PRs your live sessions shipped and what conductor would do with each |
+| `conductor merge owner/repo#n` | Merge one PR now |
+| `conductor tick [--auto] [--prs] [--merge]` | One full pass as JSON (what the dashboard runs) |
+| `conductor log` | Audit log of every approve, deny, send, merge and revive |
 
 `<t>` can be the number from `ls`, a `surface:N` ref, a session id prefix, or a unique piece of the pane title or folder.
 
@@ -70,6 +120,12 @@ Approving prompts for another session is powerful, so the defaults are cautious:
 
 Note that if your Claude settings already allow a tool (for example `"allow": ["Bash"]`), those sessions never show a prompt, so conductor never sees one.
 
+### Pull requests
+
+Conductor only touches **PRs your live sessions shipped**: the PR link a session got back from its own `gh pr create`, or the open PR for the branch a session has checked out. Teammates' PRs, Dependabot's, and anything else in the same repos are never looked at.
+
+A PR merges when it is open and not a draft, has no conflicts, every check is green (or it has none), branch protection allows it, and it hasn't changed for `settle_minutes` (default 3). Failing checks or conflicts are sent back to the session that shipped it, once per commit and only while that session is idle. The labels `wip`, `hold`, `do-not-merge` and `no-automerge`, or a `[WIP]` title, keep a PR from merging. Auto-merge is off in the CLI unless you pass `--merge` or set `"auto_merge": true`.
+
 ### Policy file
 
 `~/.config/conductor/policy.json`:
@@ -78,7 +134,11 @@ Note that if your Claude settings already allow a tool (for example `"allow": ["
 {
   "extra_safe_commands": ["just test", "uv run pytest"],
   "extra_deny_patterns": ["\\bprod\\b"],
-  "edits": "ask"
+  "edits": "ask",
+  "auto_merge": false,
+  "merge_method": "merge",
+  "settle_minutes": 3,
+  "pr_scan_seconds": 60
 }
 ```
 
@@ -96,7 +156,8 @@ Reading the screen is a heuristic. If Claude Code changes its UI, `ls` may show 
 ## Tests
 
 ```bash
-python3 -m unittest discover tests
+python3 -m unittest discover tests   # CLI: screen parsing, policy, PR rules
+claude plugin test plugin            # dashboard pane
 ```
 
 ## License

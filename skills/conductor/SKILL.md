@@ -9,6 +9,10 @@ You are the master session. The `conductor` CLI lets you see and drive the user'
 
 Check it is installed: `conductor --version`. If not, tell the user to run `./install.sh` from the claude-conductor repo. It needs cmux; outside cmux only `sessions` and `revive` (without `--open`) work.
 
+## The dashboard
+
+When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conduct`. The dashboard is a live pane that refreshes every 4 seconds: it approves prompts the policy calls safe, lists the ones that need the user with Approve/Deny buttons (`y`/`n`), and merges the PRs live sessions shipped once checks pass (`a` toggles autopilot, `m` toggles auto-merge). If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
+
 ## Commands
 
 | Goal | Command |
@@ -24,6 +28,8 @@ Check it is installed: `conductor --version`. If not, tell the user to run `./in
 | List closed sessions | `conductor sessions` |
 | Give a closed session a task | `conductor revive <id> "task" [--wait]` |
 | Reopen a closed session in a pane | `conductor revive <id> --open` |
+| PRs your live sessions shipped | `conductor prs` (`--merge` merges ready ones, `--notify` sends failing ones back) |
+| Merge one PR now | `conductor merge owner/repo#12` |
 | What conductor has done | `conductor log` |
 
 `<target>` is the number from `conductor ls`, a `surface:N` ref, a session id prefix, or a unique piece of the pane title or folder.
@@ -41,6 +47,10 @@ States: `prompt` (waiting on a permission prompt), `busy` (working), `idle` (wai
 7. **Closed sessions.** `conductor revive <id> "task"` runs `claude -p --resume` in the session's own folder in the background and logs output under `~/.local/state/conductor/`. Headless sessions can't ask permission, so tools they need must be allowed: pass `--allow "Bash(npm test:*)"` or `--permission-mode acceptEdits` only with the user's agreement. Use `--wait` to get the answer back in this turn.
 8. **Report faithfully.** After acting, say what you approved, denied or sent, to which session. `conductor log` is the record.
 
+## Pull requests
+
+Conductor only touches PRs that a live session shipped: PRs whose link came back from that session's own `gh pr create`, or the open PR for the branch the session has checked out. It never looks at teammates' or bots' PRs. A PR merges when it is open, not a draft, has no conflicts, every check is green (or there are none), branch protection allows it, and it hasn't changed for `settle_minutes`. A PR with failing checks or conflicts is sent back to the session that shipped it (once per commit, only when that session is idle). Labels `wip`, `hold`, `do-not-merge`, `no-automerge` or a `[WIP]` title keep a PR from merging.
+
 ## Policy
 
 Defaults live in the script. The user can override them in `~/.config/conductor/policy.json`:
@@ -49,7 +59,10 @@ Defaults live in the script. The user can override them in `~/.config/conductor/
 {
   "extra_safe_commands": ["just test", "uv run pytest"],
   "extra_deny_patterns": ["\\bprod\\b"],
-  "edits": "ask"
+  "edits": "ask",
+  "auto_merge": false,
+  "merge_method": "merge",
+  "settle_minutes": 3
 }
 ```
 

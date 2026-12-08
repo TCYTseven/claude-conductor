@@ -1,0 +1,11 @@
+{
+  "name": "conductor",
+  "version": "0.2.0",
+  "description": "A live dashboard pane for your other Claude Code sessions: approves safe prompts, shows what needs you, and merges the PRs your sessions ship once checks pass.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "TCYTseven"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/TCYTseven/claude-conductor"
+}

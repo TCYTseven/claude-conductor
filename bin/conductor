@@ -79,6 +79,12 @@ DEFAULT_POLICY = {
     ],
     # File edits and creations: "ask" (send to you) or "allow".
     "edits": "ask",
+    # Pull requests in the repos your sessions work in.
+    "auto_merge": False,          # the dashboard's merge switch starts in this position
+    "merge_method": "merge",      # merge | squash | rebase
+    "settle_minutes": 3,          # wait this long after a PR's last update before merging
+    "pr_scan_seconds": 60,        # how often to ask GitHub
+    "skip_labels": ["wip", "do-not-merge", "no-automerge", "hold"],
     # Anything else (MCP tools, web fetches, unknown prompts): always "ask".
 }
 
@@ -94,6 +100,9 @@ def load_policy():
             policy[key] = list(user.get(key, policy[key])) + list(user.get("extra_" + key, []))
         if user.get("edits") in ("ask", "allow"):
             policy["edits"] = user["edits"]
+        for key in ("auto_merge", "merge_method", "settle_minutes", "pr_scan_seconds", "skip_labels"):
+            if key in user:
+                policy[key] = user[key]
     return policy
 
 
@@ -638,6 +647,364 @@ def cmd_log(args):
     return EXIT_OK
 
 
+# --------------------------------------------------------------------------
+# Pull requests
+# --------------------------------------------------------------------------
+
+GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+PENDING = {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"}
+STATE_FILE = STATE_DIR / "state.json"
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, default=str, indent=1))
+    tmp.replace(STATE_FILE)
+
+
+def run(argv, cwd=None, timeout=30):
+    try:
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def repo_of(cwd):
+    """owner/name of the GitHub repo a folder is in, or None."""
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    code, out, _ = run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], cwd=cwd, timeout=15)
+    return (out.strip() or None) if code == 0 else None
+
+
+PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b|create_pull_request", re.I)
+
+
+def current_branch(cwd):
+    code, out, _ = run(["git", "-C", cwd, "branch", "--show-current"], timeout=5)
+    return out.strip() if code == 0 else ""
+
+
+def transcript_path(session_id):
+    if not session_id or not CLAUDE_PROJECTS.exists():
+        return None
+    hits = list(CLAUDE_PROJECTS.glob("*/%s.jsonl" % session_id))
+    return hits[0] if hits else None
+
+
+def _blocks(entry):
+    c = (entry.get("message") or {}).get("content")
+    return c if isinstance(c, list) else []
+
+
+def prs_created_in(session_id, cache):
+    """PRs a session opened itself: the PR link in the result of its `gh pr create`
+    (or a create_pull_request tool). Reads the transcript incrementally."""
+    path = transcript_path(session_id)
+    if not path:
+        return []
+    rec = cache.setdefault(session_id, {"offset": 0, "pending": [], "prs": []})
+    size = path.stat().st_size
+    if size < rec["offset"]:
+        rec.update(offset=0, pending=[], prs=[])
+    pending, prs = set(rec["pending"]), rec["prs"]
+    with open(path, "rb") as f:
+        f.seek(rec["offset"])
+        data = f.read()
+    cut = data.rfind(b"\n") + 1  # only whole lines
+    for raw in data[:cut].splitlines():
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        for b in _blocks(e):
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use":
+                inp = b.get("input") or {}
+                text = " ".join(str(v) for v in inp.values()) + " " + str(b.get("name", ""))
+                if CREATE_RE.search(text):
+                    pending.add(b.get("id"))
+            elif b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
+                content = b.get("content")
+                if isinstance(content, list):
+                    content = " ".join(x.get("text", "") for x in content if isinstance(x, dict))
+                for repo, num in PR_URL_RE.findall(str(content)):
+                    key = "%s#%s" % (repo, num)
+                    if key not in prs:
+                        prs.append(key)
+                pending.discard(b.get("tool_use_id"))
+    rec.update(offset=rec["offset"] + cut, pending=sorted(x for x in pending if x), prs=prs)
+    return list(prs)
+
+
+def pr_for_branch(cwd):
+    """The open PR for the branch a session's folder has checked out, if any."""
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    branch = current_branch(cwd)
+    if not branch or branch in ("main", "master", "develop", "dev", "trunk"):
+        return None
+    code, out, _ = run(["gh", "pr", "view", "--json", "url,state"], cwd=cwd, timeout=20)
+    if code != 0:
+        return None
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None
+    m = PR_URL_RE.search(d.get("url", ""))
+    return "%s#%s" % m.groups() if m and d.get("state") == "OPEN" else None
+
+
+def session_prs(panes):
+    """Map "owner/repo#n" -> the pane whose session shipped it. Only live sessions count."""
+    st = load_state()
+    cache = st.get("transcripts", {})
+    found = {}
+    for p in panes:
+        sid = p.get("session_id")
+        if not sid:
+            continue
+        for key in prs_created_in(sid, cache):
+            found.setdefault(key, p)
+        b = pr_for_branch(p.get("cwd"))
+        if b:
+            found.setdefault(b, p)
+    live = {p.get("session_id") for p in panes}
+    st = load_state()
+    st["transcripts"] = {k: v for k, v in cache.items() if k in live}
+    save_state(st)
+    return found
+
+
+def check_summary(rollup):
+    """(state, failing names) where state is green/pending/failing/none."""
+    if not rollup:
+        return "none", []
+    failing, pending = [], False
+    for c in rollup:
+        name = c.get("name") or c.get("context") or "check"
+        status = (c.get("status") or "").upper()
+        concl = (c.get("conclusion") or c.get("state") or "").upper()
+        if status and status != "COMPLETED":
+            pending = True
+        elif concl in PENDING:
+            pending = True
+        elif concl not in GREEN:
+            failing.append(name)
+    if failing:
+        return "failing", failing
+    return ("pending" if pending else "green"), []
+
+
+def pr_verdict(pr, policy, now=None):
+    """Decide what to do with one PR: (action, reason).
+
+    action: merge | wait | fix (failing checks/conflicts: tell the session) | skip
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if pr.get("isDraft"):
+        return "skip", "draft"
+    labels = {(l.get("name") or "").lower() for l in pr.get("labels") or []}
+    skip = {s.lower() for s in policy.get("skip_labels", [])}
+    if labels & skip:
+        return "skip", "labelled %s" % ", ".join(sorted(labels & skip))
+    if re.match(r"^\s*(\[?wip\]?|draft)\b", pr.get("title") or "", re.I):
+        return "skip", "title says WIP"
+    mergeable = (pr.get("mergeable") or "").upper()
+    if mergeable == "CONFLICTING":
+        return "fix", "merge conflicts"
+    checks, failing = check_summary(pr.get("statusCheckRollup"))
+    if checks == "failing":
+        return "fix", "failing checks: " + ", ".join(failing[:4])
+    if checks == "pending":
+        return "wait", "checks running"
+    if mergeable != "MERGEABLE":
+        return "wait", "GitHub is still working out if it can merge (%s)" % (mergeable.lower() or "unknown")
+    state = (pr.get("mergeStateStatus") or "").upper()
+    if state in ("BLOCKED",):
+        return "wait", "blocked by branch protection (needs a review or a required check)"
+    if state == "BEHIND":
+        return "wait", "branch is behind its base"
+    settle = float(policy.get("settle_minutes", 3))
+    last = pr.get("updatedAt")
+    if last and settle > 0:
+        try:
+            t = dt.datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+            left = settle - (now - t).total_seconds() / 60
+            if left > 0:
+                return "wait", "settling, merges in %dm" % max(1, round(left))
+        except ValueError:
+            pass
+    return "merge", "checks %s, no conflicts" % ("green" if checks == "green" else "none")
+
+
+PR_FIELDS = ("number,title,url,state,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,"
+             "statusCheckRollup,labels,author,updatedAt")
+
+
+def fetch_pr(key):
+    repo, num = key.split("#")
+    code, out, err = run(["gh", "pr", "view", num, "--repo", repo, "--json", PR_FIELDS], timeout=30)
+    if code != 0:
+        return None, (err or out).strip()
+    try:
+        return json.loads(out), None
+    except ValueError:
+        return None, "bad JSON from gh"
+
+
+def merge_pr(repo, number, method):
+    flag = {"merge": "--merge", "squash": "--squash", "rebase": "--rebase"}.get(method, "--merge")
+    code, out, err = run(["gh", "pr", "merge", str(number), "--repo", repo, flag], timeout=60)
+    return code == 0, (out + err).strip()
+
+
+def scan_prs(panes, policy, do_merge=False, do_notify=False, events=None):
+    """One pass over the PRs that live sessions shipped. Nothing else is touched."""
+    events = events if events is not None else []
+    state = load_state()
+    notified = state.get("notified", {})
+    history = state.get("pr_history", {})  # merged/closed PRs stay listed for a day
+    rows = []
+    for key, owner in sorted(session_prs(panes).items()):
+        repo, num = key.split("#")
+        if history.get(key, {}).get("final"):
+            rows.append(history[key]["row"])
+            continue
+        pr, err = fetch_pr(key)
+        if pr is None:
+            rows.append({"repo": repo, "number": int(num), "title": "", "action": "error",
+                         "reason": short(err, 80), "session": owner.get("title")})
+            continue
+        row = {"repo": repo, "number": pr["number"], "title": pr.get("title", ""), "url": pr.get("url"),
+               "branch": pr.get("headRefName"), "session": owner.get("title"), "surface": owner.get("surface")}
+        if pr.get("state") != "OPEN":
+            row.update(action=pr.get("state", "").lower(), reason=pr.get("state", "").lower())
+            history[key] = {"final": True, "row": row, "at": time.time()}
+            rows.append(row)
+            continue
+        action, reason = pr_verdict(pr, policy)
+        row.update(action=action, reason=reason)
+        if action == "merge" and do_merge:
+            ok, msg = merge_pr(repo, pr["number"], policy.get("merge_method", "merge"))
+            row["action"] = "merged" if ok else "merge-failed"
+            row["reason"] = "merged by conductor" if ok else short(msg, 160)
+            audit("merge" if ok else "merge-failed", key, short(msg, 200))
+            events.append({"kind": row["action"], "text": "%s %s %s" % (
+                "Merged" if ok else "Couldn't merge", key, short(pr.get("title", ""), 50))})
+            if ok:
+                history[key] = {"final": True, "row": row, "at": time.time()}
+        elif action == "fix" and do_notify:
+            fp = "%s@%s" % (key, pr.get("headRefOid", ""))
+            if notified.get(fp) != reason and owner.get("state") == "idle":
+                msg = ("Your PR %s (%s) can't merge yet: %s. Please fix it and push. Conductor merges it "
+                       "automatically once checks pass and there are no conflicts.") % (
+                    pr.get("url", key), pr.get("title", ""), reason)
+                cmux("paste", "--surface", owner["surface"], "--submit", msg, check=False)
+                notified[fp] = reason
+                audit("notify", owner["surface"], "%s: %s" % (key, reason))
+                events.append({"kind": "notify", "text": "Asked %s to fix %s (%s)" % (
+                    short(owner.get("title", ""), 24), key, short(reason, 50))})
+                row["reason"] += " · asked the session to fix it"
+        rows.append(row)
+    history = {k: v for k, v in history.items() if time.time() - v.get("at", 0) < 86400}
+    state = load_state()
+    state.update(notified=notified, pr_history=history)
+    save_state(state)
+    return rows
+
+
+def cmd_prs(args):
+    policy = load_policy()
+    panes = [describe(p) for p in list_panes()]
+    rows = scan_prs(panes, policy, do_merge=args.merge, do_notify=args.notify)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return EXIT_OK
+    if not rows:
+        print("No PRs from your live sessions.")
+    for r in rows:
+        if r.get("error"):
+            print("  %-28s error: %s" % (r["repo"], short(r["error"], 60)))
+            continue
+        print("  %-9s %s#%-5d %-40s %s  [%s]" % (r["action"], r["repo"], r["number"], short(r["title"], 40),
+                                               r["reason"], short(r.get("session") or "", 24)))
+    return EXIT_OK
+
+
+def cmd_merge(args):
+    m = re.match(r"^([\w.-]+/[\w.-]+)#(\d+)$", args.pr)
+    if not m:
+        die("give the PR as owner/repo#number", EXIT_USAGE)
+    ok, msg = merge_pr(m.group(1), int(m.group(2)), args.method or load_policy().get("merge_method", "merge"))
+    audit("merge" if ok else "merge-failed", args.pr, short(msg, 200))
+    print(msg or ("Merged " + args.pr))
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+# --------------------------------------------------------------------------
+# tick: one full pass, for the dashboard
+# --------------------------------------------------------------------------
+
+
+def cmd_tick(args):
+    """Scan panes, auto-approve by policy, scan PRs (throttled), merge and notify.
+
+    Prints one JSON object the dashboard draws from.
+    """
+    policy = load_policy()
+    events = []
+    panes = []
+    for p in list_panes():
+        p = describe(p)
+        item = {k: p.get(k) for k in ("n", "surface", "title", "session_id", "cwd", "state", "kind",
+                                       "question", "command_block")}
+        if p["state"] == "prompt":
+            decision, reason = classify(p, policy)
+            what = short(" ".join(p.get("command_block") or [p.get("question", "")]), 90)
+            item.update(decision=decision, reason=reason, what=what)
+            if decision == "safe" and args.auto:
+                press(p["surface"], "1")
+                audit("auto-approve", p["surface"], what + " | " + reason)
+                events.append({"kind": "approved", "text": "Approved %s in %s: %s" % (
+                    p.get("kind"), short(p["title"], 24), short(what, 50))})
+                item.update(state="busy", decision="approved")
+        panes.append(item)
+
+    state = load_state()
+    last = state.get("pr_scan_at", 0)
+    interval = float(policy.get("pr_scan_seconds", 60))
+    prs = state.get("prs", [])
+    if args.prs and (args.force_prs or time.time() - last >= interval):
+        prs = scan_prs([dict(p, **{"state": p["state"]}) for p in panes], policy,
+                       do_merge=args.merge, do_notify=args.merge, events=events)
+        state = load_state()
+        state.update(prs=prs, pr_scan_at=time.time())
+        save_state(state)
+        last = state["pr_scan_at"]
+    print(json.dumps({
+        "at": dt.datetime.now().strftime("%H:%M:%S"),
+        "panes": panes,
+        "prs": prs,
+        "pr_scan_at": dt.datetime.fromtimestamp(last).strftime("%H:%M:%S") if last else None,
+        "events": events,
+        "policy": {"edits": policy.get("edits"), "auto_merge": policy.get("auto_merge"),
+                   "merge_method": policy.get("merge_method")},
+    }))
+    return EXIT_OK
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="conductor", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version="conductor " + VERSION)
@@ -704,6 +1071,24 @@ def main(argv=None):
     s = sub.add_parser("log", help="show the audit log of everything conductor did")
     s.add_argument("-n", type=int, default=30)
     s.set_defaults(fn=cmd_log)
+
+    s = sub.add_parser("prs", help="PRs your live sessions shipped, and what conductor would do with each")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--merge", action="store_true", help="merge the ones that are ready")
+    s.add_argument("--notify", action="store_true", help="tell the owning session to fix failing ones")
+    s.set_defaults(fn=cmd_prs)
+
+    s = sub.add_parser("merge", help="merge one PR now")
+    s.add_argument("pr", help="owner/repo#number")
+    s.add_argument("--method", choices=["merge", "squash", "rebase"])
+    s.set_defaults(fn=cmd_merge)
+
+    s = sub.add_parser("tick", help="one full pass as JSON (used by the dashboard)")
+    s.add_argument("--auto", action="store_true", help="approve prompts the policy calls safe")
+    s.add_argument("--prs", action="store_true", help="also scan PRs (throttled by pr_scan_seconds)")
+    s.add_argument("--merge", action="store_true", help="merge ready PRs and send failing ones back")
+    s.add_argument("--force-prs", action="store_true", help="scan PRs now, ignoring the throttle")
+    s.set_defaults(fn=cmd_tick)
 
     args = ap.parse_args(argv)
     if not getattr(args, "fn", None):
