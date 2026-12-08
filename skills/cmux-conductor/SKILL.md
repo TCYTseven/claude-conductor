@@ -12,7 +12,7 @@ Check it is installed: `conductor --version`. If not, tell the user to run `./in
 
 ## The dashboard
 
-When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conductor-dashboard`. The dashboard is a full-width block in the conversation that refreshes every 4 seconds: it allows prompts the policy calls safe, shows the ones that need the user with Allow / Don't allow buttons, and merges the PRs live sessions shipped once checks pass. The session that opened it is the orchestrator. When the user tells it to change what it does on its own ("stop merging PRs", "ask me about every prompt", "turn auto-merge back on"), call the `mcp__conductor__set_settings` tool with `auto_merge` and/or `auto_allow`. The user can also click the settings on the dashboard or run `/conductor-dashboard settings`; `/conductor-dashboard stop` turns it off. If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
+When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conductor-dashboard`. The dashboard is a full-width block in the conversation that refreshes every 4 seconds: it allows prompts the policy calls safe, shows the ones that need the user with Allow / Don't allow buttons, and merges the PRs live sessions shipped once checks pass. The session that opened it is the orchestrator. When the user tells it to change what it does on its own ("stop merging PRs", "ask me about every prompt", "turn auto-merge back on"), call the `mcp__conductor__set_settings` tool with `auto_merge`, `auto_allow` and/or `auto_commit` ("auto-commit my work", "stop auto-committing"). The user can also click the settings on the dashboard or run `/conductor-dashboard settings`; `/conductor-dashboard stop` turns it off. If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
 
 ## Commands
 
@@ -32,6 +32,7 @@ When the user says "open conductor", "open the dashboard" or wants to watch all 
 | Reopen a closed session in a pane | `conductor revive <id> --open` |
 | PRs your live sessions shipped | `conductor prs` (`--merge` merges ready ones, `--notify` sends failing ones back) |
 | Merge one PR now | `conductor merge owner/repo#12` |
+| Idle sessions sitting on uncommitted work | `conductor commits` (`--nudge` asks them to commit to a branch and open a PR) |
 | What conductor has done | `conductor log` |
 
 `<target>` is the number from `conductor ls`, a `surface:N` ref, a session id prefix, or a unique piece of the pane title or folder.
@@ -52,6 +53,12 @@ States: `prompt` (waiting on a permission prompt), `busy` (working), `idle` (wai
 ## Pull requests
 
 Conductor only touches PRs that a live session shipped: PRs whose link came back from that session's own `gh pr create`, or the open PR for the branch the session has checked out. It never looks at teammates' or bots' PRs. A PR merges when it is open, not a draft, has no conflicts, every check is green (or there are none), branch protection allows it, and it hasn't changed for `settle_minutes`. A PR with failing checks or conflicts is sent back to the session that shipped it (once per commit, only when that session is idle). Labels `wip`, `hold`, `do-not-merge`, `no-automerge` or a `[WIP]` title keep a PR from merging.
+
+## Auto-commit
+
+With auto-commit on (the dashboard toggle, or `conductor tick --commit`), conductor asks each idle session that has uncommitted changes to commit them to a new branch, push, and open a PR, once per state of its folder. It skips a session whose user said "don't commit" / "hold off on commits" (until they say "go ahead and commit"), and never types over a draft. While it is on, the commands that do this (`git checkout -b`, `git add`, `git commit`, `git push -u origin <branch>`, `gh pr create`) count as safe; pushing to main or master, `--force`, `--amend` and `--no-verify` still go to the user.
+
+The orchestrator commits its own work the same way: when auto-commit is on and you finish changes in a git repo, commit them to a new branch, push and open a PR without asking, unless the user said not to. Conductor merges the orchestrator's own PRs too.
 
 ## Policy
 

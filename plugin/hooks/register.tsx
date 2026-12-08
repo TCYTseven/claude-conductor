@@ -17,8 +17,8 @@ const snap = atom({ plugin: 'conductor', key: 'snap' } as const, null, { shape: 
 const feed = atom({ plugin: 'conductor', key: 'feed' } as const, [], { shape: 'feed-1' })
 const settings = atom(
   { plugin: 'conductor', key: 'prefs' } as const,
-  { autopilot: true, autoMerge: true, isRunning: false },
-  { shape: 'settings-1' },
+  { autopilot: true, autoMerge: true, autoCommit: false, isRunning: false },
+  { shape: 'settings-2' },
 )
 // The id of the dashboard block now in the conversation; older blocks fold to one line.
 const row = atom({ plugin: 'conductor', key: 'row' } as const, null, { shape: 'row-1' })
@@ -103,6 +103,7 @@ async function tick($: EngineInterface, forcePrs = false) {
     const argv = [BIN, 'tick', '--prs']
     if (s.autopilot) argv.push('--auto')
     if (s.autoMerge) argv.push('--merge')
+    if (s.autoCommit) argv.push('--commit')
     if (forcePrs) argv.push('--force-prs')
     const ran = await $.process.run(argv, { timeoutMs: 180000 })
     if (ran.exitCode !== 0) {
@@ -158,13 +159,14 @@ async function loadSettings($: EngineInterface) {
     ...s,
     autopilot: stored.autopilot ?? s.autopilot,
     autoMerge: stored.autoMerge ?? s.autoMerge,
+    autoCommit: stored.autoCommit ?? s.autoCommit,
   }))
 }
 
 async function saveSettings($: EngineInterface, change: Partial<Prefs>) {
   await update($, settings, s => ({ ...s, ...change }))
   const s: Prefs = await read($, settings)
-  await $.store.set('settings', { autopilot: s.autopilot, autoMerge: s.autoMerge })
+  await $.store.set('settings', { autopilot: s.autopilot, autoMerge: s.autoMerge, autoCommit: s.autoCommit })
 }
 
 async function openDashboard($: EngineInterface) {
@@ -176,6 +178,14 @@ async function openDashboard($: EngineInterface) {
   start($)
   void tick($, true)
 }
+
+function settingsLine(s: Prefs): string {
+  return `Auto-merge ${s.autoMerge ? 'on' : 'off'}, auto-allow ${s.autopilot ? 'on' : 'off'}, auto-commit ${s.autoCommit ? 'on' : 'off'}`
+}
+
+// Told to the orchestrator itself, which commits its own work (conductor never types into this session).
+const SELF_COMMIT =
+  'Auto-commit is on: when you finish changes in a git repo, commit them to a new branch (not main), push, and open a PR with gh pr create without asking, unless the user told you not to commit. Conductor merges it once checks pass.'
 
 const YES = 'Yes'
 const NO = 'No'
@@ -191,11 +201,16 @@ async function askSettings($: EngineInterface): Promise<string> {
     'Allow safe permission prompts for you (tests, reads, builds)? Risky ones always come to you.',
     { header: 'Auto-allow', options: [YES, NO] },
   )
+  const commit = await $.ui.ask(
+    'When a session finishes with uncommitted work, ask it to commit to a new branch and open a PR (unless you told it not to)?',
+    { header: 'Auto-commit', options: [YES, NO] },
+  )
   const autoMerge = merge === NO ? false : merge === YES ? true : s.autoMerge
   const autopilot = approve === NO ? false : approve === YES ? true : s.autopilot
-  await saveSettings($, { autoMerge, autopilot })
-  await log($, 'setting', `Settings: auto-merge ${autoMerge ? 'on' : 'off'}, auto-allow ${autopilot ? 'on' : 'off'}`)
-  return `Saved. Auto-merge PRs: ${autoMerge ? 'yes' : 'no'}. Allow safe prompts for you: ${autopilot ? 'yes' : 'no'}.`
+  const autoCommit = commit === NO ? false : commit === YES ? true : s.autoCommit
+  await saveSettings($, { autoMerge, autopilot, autoCommit })
+  await log($, 'setting', settingsLine({ autoMerge, autopilot, autoCommit, isRunning: true }))
+  return `Saved. Auto-merge PRs: ${autoMerge ? 'yes' : 'no'}. Allow safe prompts for you: ${autopilot ? 'yes' : 'no'}. Auto-commit: ${autoCommit ? 'yes' : 'no'}.`
 }
 
 // A Button only takes presses on its text, so pad each line to the box's width:
@@ -222,7 +237,9 @@ async function toggle($: EngineInterface, change: Partial<Prefs>) {
   const s: Prefs = await read($, settings)
   await log($, 'setting', change.autoMerge !== undefined
     ? (s.autoMerge ? 'Auto-merge is on' : 'Auto-merge is off: PRs wait for you')
-    : (s.autopilot ? 'Auto-allow is on' : 'Auto-allow is off: every prompt waits for you'))
+    : change.autoCommit !== undefined
+      ? (s.autoCommit ? 'Auto-commit is on: finished work gets committed to a branch and a PR' : 'Auto-commit is off: sessions commit only when asked')
+      : (s.autopilot ? 'Auto-allow is on' : 'Auto-allow is off: every prompt waits for you'))
 }
 
 async function act($: EngineInterface, argv: string[], note: string) {
@@ -236,7 +253,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: COMMAND,
-      description: 'Open the Conductor dashboard of all your sessions. Add "settings" to choose auto-merge and auto-allow.',
+      description: 'Open the Conductor dashboard of all your sessions. Add "settings" to choose auto-merge, auto-allow and auto-commit.',
     })
     await $.tool.register({
       name: 'open_dashboard',
@@ -248,12 +265,13 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'set_settings',
       description:
-        'Change what Conductor (the orchestrator in this session) does on its own. auto_merge: merge the PRs the user\'s sessions open once every check passes. auto_allow: approve permission prompts its safety policy calls safe (risky ones always go to the user). Call this when the user says things like "stop merging PRs", "pause auto-merge", "don\'t approve anything", "ask me about every prompt" or "turn auto-merge back on". Leave out a field to keep it.',
+        'Change what Conductor (the orchestrator in this session) does on its own. auto_merge: merge the PRs the user\'s sessions open once every check passes. auto_allow: approve permission prompts its safety policy calls safe (risky ones always go to the user). auto_commit: when a session finishes with uncommitted work, ask it to commit to a new branch, push and open a PR, unless the user told it not to; while it is on, this session commits its own finished work the same way. Call this when the user says things like "stop merging PRs", "pause auto-merge", "don\'t approve anything", "ask me about every prompt", "turn auto-merge back on", "auto-commit my work" or "stop auto-committing". Leave out a field to keep it.',
       inputSchema: {
         type: 'object',
         properties: {
           auto_merge: { type: 'boolean', description: 'true to merge ready PRs automatically, false to leave them for the user' },
           auto_allow: { type: 'boolean', description: 'true to approve safe prompts automatically, false to send every prompt to the user' },
+          auto_commit: { type: 'boolean', description: 'true to have sessions commit finished work to a new branch and open a PR, false to commit only when asked' },
         },
       },
       isDeferred: false,
@@ -281,26 +299,31 @@ export const register: Register = on => {
       return { text: 'Conductor stopped. Nothing is allowed or merged until you open it again.' }
     }
     await openDashboard($)
-    return { text: "Conductor is on. Talk to me here to change what it does, like \"stop merging PRs\"." }
+    const s: Prefs = await read($, settings)
+    return { text: `Conductor is on. Talk to me here to change what it does, like "stop merging PRs".${s.autoCommit ? ` ${SELF_COMMIT}` : ''}` }
   })
 
   on('tool.run', { tool: 'mcp__conductor__open_dashboard' }, async $ => {
     await openDashboard($)
-    return { result: `The Conductor dashboard is open in the conversation and refreshes every few seconds. The user can change auto-merge and auto-allow with /${COMMAND} settings.` }
+    const s: Prefs = await read($, settings)
+    return { result: `The Conductor dashboard is open in the conversation and refreshes every few seconds. ${settingsLine(s)}. The user can change these with /${COMMAND} settings.${s.autoCommit ? ` ${SELF_COMMIT}` : ''}` }
   })
 
   on('tool.run', { tool: 'mcp__conductor__set_settings' }, async ($, e) => {
-    const args = e as unknown as { auto_merge?: unknown; auto_allow?: unknown; input?: { auto_merge?: unknown; auto_allow?: unknown } }
+    type Input = { auto_merge?: unknown; auto_allow?: unknown; auto_commit?: unknown }
+    const args = e as unknown as Input & { input?: Input }
     const merge = args.auto_merge ?? args.input?.auto_merge
     const allow = args.auto_allow ?? args.input?.auto_allow
+    const commit = args.auto_commit ?? args.input?.auto_commit
     const change: Partial<Prefs> = {}
     if (typeof merge === 'boolean') change.autoMerge = merge
     if (typeof allow === 'boolean') change.autopilot = allow
+    if (typeof commit === 'boolean') change.autoCommit = commit
     if (Object.keys(change).length) await saveSettings($, change)
     const now: Prefs = await read($, settings)
-    const text = `Auto-merge ${now.autoMerge ? 'on' : 'off'}, auto-allow ${now.autopilot ? 'on' : 'off'}`
+    const text = settingsLine(now)
     await log($, 'setting', text)
-    return { result: `${text}.` }
+    return { result: `${text}.${now.autoCommit ? ` ${SELF_COMMIT}` : ''}` }
   })
 
   // A slim bar above the prompt with the same controls. Blocks in the conversation
@@ -324,6 +347,9 @@ export const register: Register = on => {
         </Button>
         <Button key="bar-allow" plain onPress={() => toggle($, { autopilot: !s.autopilot })}>
           <Text color={s.autopilot ? 'success' : 'inactive'}>{s.autopilot ? '●' : '○'}</Text> auto-allow
+        </Button>
+        <Button key="bar-commit" plain onPress={() => toggle($, { autoCommit: !s.autoCommit })}>
+          <Text color={s.autoCommit ? 'success' : 'inactive'}>{s.autoCommit ? '●' : '○'}</Text> auto-commit
         </Button>
         {first && <Text color="permission">· {cut(sessionName(first), 18)}: {cut(first.what ?? '', 24)}</Text>}
         {first && (
@@ -415,9 +441,13 @@ export const register: Register = on => {
               <Text color={s.autopilot ? 'success' : 'inactive'}>{s.autopilot ? '● ' : '○ '}</Text>
               {s.autopilot ? 'Allowing safe prompts' : 'Asking about every prompt'}
             </Button>
+            <Button key="toggle-commit" onPress={() => toggle($, { autoCommit: !s.autoCommit })}>
+              <Text color={s.autoCommit ? 'success' : 'inactive'}>{s.autoCommit ? '● ' : '○ '}</Text>
+              {s.autoCommit ? 'Committing finished work to a PR' : 'Not auto-committing'}
+            </Button>
             <Button key="refresh" dimColor onPress={() => tick($, true)}>Refresh</Button>
           </Box>
-          <Text dimColor>Click a setting to flip it, or just tell me below: "stop merging PRs", "ask me before anything".</Text>
+          <Text dimColor>Click a setting to flip it, or just tell me below: "stop merging PRs", "auto-commit my work".</Text>
         </Box>
 
         {data?.error && (
@@ -541,7 +571,7 @@ export const register: Register = on => {
             {items.slice(-4).map((it, i) => (
               <Text key={`f-${i}-${it.at}`}>
                 <Text dimColor>{it.at}  </Text>
-                <Text color={it.kind === 'needs-you' ? 'permission' : it.kind === 'merged' ? 'merged' : it.kind === 'error' || it.kind === 'merge-failed' ? 'error' : 'text'}>
+                <Text color={it.kind === 'needs-you' ? 'permission' : it.kind === 'merged' ? 'merged' : it.kind === 'commit' ? 'claude' : it.kind === 'error' || it.kind === 'merge-failed' ? 'error' : 'text'}>
                   {cut(it.text, inner - 8)}
                 </Text>
               </Text>

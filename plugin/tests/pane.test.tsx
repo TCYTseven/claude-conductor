@@ -53,6 +53,7 @@ test('the dashboard shows what needs you, the sessions and the PRs in plain word
     expect(await ui.find({ type: 'Text', text: /Add login/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Orchestrator$/ })).toBeDefined()
     expect(await ui.find({ key: 'toggle-merge' })).toBeDefined()
+    expect(await ui.find({ key: 'toggle-commit' })).toBeDefined()
     expect(await ui.find({ key: 'card-surface:7' })).toBeDefined()
     expect(await ui.find({ key: 'step-checking' })).toBeDefined()
     await ui.unmount()
