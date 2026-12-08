@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""conductor: run several Claude Code sessions from one master session.
+
+It works through cmux (https://cmux.dev): it reads each pane's screen, works out
+what that session is doing, answers its permission prompts by policy, types new
+instructions into it, and resumes sessions that are no longer open.
+
+Standard library only. Python 3.9+.
+"""
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+STATE_DIR = Path(os.environ.get("CONDUCTOR_STATE_DIR", Path.home() / ".local/state/conductor"))
+POLICY_PATH = Path(os.environ.get("CONDUCTOR_POLICY", Path.home() / ".config/conductor/policy.json"))
+CLAUDE_PROJECTS = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
+
+# Exit codes, so a master session (or a script) can branch on the result.
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_NEEDS_YOU = 3  # watch --once: at least one prompt needs a human decision
+
+# --------------------------------------------------------------------------
+# Policy
+# --------------------------------------------------------------------------
+
+DEFAULT_POLICY = {
+    # A Bash command is approved automatically only when every part of it
+    # (split on && || ; |) starts with one of these and nothing in it is denied.
+    "safe_commands": [
+        "ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "fd", "tree",
+        "echo", "which", "file", "stat", "du", "df", "date", "env", "printenv",
+        "sort", "uniq", "cut", "jq", "diff",
+        "git status", "git diff", "git log", "git show", "git branch",
+        "git fetch", "git remote -v", "git rev-parse", "git blame", "git stash list",
+        "npm test", "npm run test", "npm run lint", "npm run typecheck", "npm run build",
+        "pnpm test", "pnpm run test", "pnpm lint", "pnpm run lint", "pnpm typecheck",
+        "pnpm run typecheck", "pnpm build", "pnpm run build",
+        "yarn test", "yarn lint", "yarn typecheck", "yarn build",
+        "bun test", "bun run test", "bun run lint", "bun run typecheck", "bun run build",
+        "npx tsc --noEmit", "tsc --noEmit", "npx vitest run", "npx jest",
+        "pytest", "python -m pytest", "python3 -m pytest", "ruff check", "mypy",
+        "go test", "go vet", "go build", "cargo test", "cargo check", "cargo build",
+        "cargo clippy", "make test", "make lint", "make check",
+        "gh pr view", "gh pr list", "gh pr checks", "gh pr diff", "gh issue view",
+        "gh issue list", "gh run list", "gh run view",
+    ],
+    # Any match anywhere in the prompt sends it to you, even if it also looks safe.
+    "deny_patterns": [
+        r"\brm\b", r"\brmdir\b", r"\bsudo\b", r"\bsu\b", r"\bdd\b", r"\bmkfs",
+        r"\bchmod\b", r"\bchown\b", r"\bmv\b", r"\bkill(all)?\b", r"\bpkill\b",
+        r"\bgit\s+push\b", r"\bgit\s+reset\b", r"\bgit\s+clean\b", r"\bgit\s+rebase\b",
+        r"\bgit\s+checkout\s+--", r"\bgit\s+restore\b", r"\bgit\s+branch\s+-[dD]\b",
+        r"\bgit\s+commit\b", r"\bgit\s+merge\b", r"\bgit\s+tag\b",
+        r"--force\b", r"\s-f\b", r"--hard\b", r"--no-verify\b",
+        r"\bdeploy\b", r"\bpublish\b", r"\brelease\b", r"\bvercel\b", r"\bnetlify\b",
+        r"\brailway\s+up\b", r"\bwrangler\b", r"\bfly\s+deploy\b", r"\bkubectl\b",
+        r"\bterraform\b", r"\bdocker\s+(rm|rmi|system|volume)\b",
+        r"\bgh\s+(pr\s+(merge|close|create)|release|repo\s+(delete|create|edit)|secret|api)\b",
+        r"\bdrop\s+(table|database|schema)\b", r"\btruncate\b", r"\bdelete\s+from\b",
+        r"\bcurl\b", r"\bwget\b", r"\bssh\b", r"\bscp\b", r"\brsync\b",
+        r"\beval\b", r"\bexec\b", r"\bsource\b", r"\bxargs\b",
+        r"-delete\b", r"-exec\b", r"\$\(", r"`", r">", r"\btee\b",
+        r"\.env\b", r"\bsecret", r"\btoken\b", r"\bpassword\b", r"id_rsa", r"\.ssh\b",
+        r"\bnpm\s+(i|install|uninstall|add)\b", r"\bpip3?\s+install\b",
+        r"\bbrew\s+(install|uninstall)\b",
+    ],
+    # File edits and creations: "ask" (send to you) or "allow".
+    "edits": "ask",
+    # Anything else (MCP tools, web fetches, unknown prompts): always "ask".
+}
+
+
+def load_policy():
+    policy = json.loads(json.dumps(DEFAULT_POLICY))
+    if POLICY_PATH.exists():
+        try:
+            user = json.loads(POLICY_PATH.read_text())
+        except ValueError as e:
+            die("policy file %s is not valid JSON: %s" % (POLICY_PATH, e))
+        for key in ("safe_commands", "deny_patterns"):
+            policy[key] = list(user.get(key, policy[key])) + list(user.get("extra_" + key, []))
+        if user.get("edits") in ("ask", "allow"):
+            policy["edits"] = user["edits"]
+    return policy
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+
+def die(msg, code=EXIT_ERROR):
+    print("conductor: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def audit(action, target, detail=""):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    line = "%s\t%s\t%s\t%s\n" % (dt.datetime.now().isoformat(timespec="seconds"), action, target, detail)
+    with open(STATE_DIR / "audit.log", "a") as f:
+        f.write(line)
+
+
+def cmux(*args, check=True, json_out=False):
+    cmd = ["cmux"] + (["--json"] if json_out else []) + list(args)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        die("cmux is not installed or not on PATH. conductor drives sessions through cmux: https://cmux.dev")
+    except subprocess.TimeoutExpired:
+        die("cmux timed out running: " + " ".join(cmd))
+    if check and p.returncode != 0:
+        die("cmux %s failed: %s" % (" ".join(args), (p.stderr or p.stdout).strip()))
+    if json_out:
+        try:
+            return json.loads(p.stdout)
+        except ValueError:
+            die("cmux returned non-JSON for: " + " ".join(cmd))
+    return p.stdout
+
+
+def pid_alive(pid, must_contain="claude"):
+    """True if pid is running and its command line mentions must_contain (guards against pid reuse)."""
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "command="],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return must_contain in out
+
+
+def short(s, n):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# --------------------------------------------------------------------------
+# Reading a pane
+# --------------------------------------------------------------------------
+
+BOX_CHARS = "│┃|╭╮╰╯"
+RULE_RE = re.compile(r"^[\s─━═╌┄-]{8,}$")
+QUESTION_RE = re.compile(r"\bDo you want to\b.*\?|\bAllow\b.*\?$|\bProceed\?$")
+OPTION_RE = re.compile(r"^(?:❯|>)?\s*(\d)\.\s+(.*)$")
+SHELL_PROMPT_RE = re.compile(r"[%$#❯]\s*$")
+CLAUDE_FOOTER_MARKERS = ("⏵⏵", "⏸", "? for shortcuts", "esc to interrupt", "mode on", "accept edits",
+                         "bypass permissions")
+
+
+def clean_line(line):
+    line = line.rstrip()
+    s = line.strip()
+    if s[:1] in BOX_CHARS:
+        s = s[1:]
+    if s[-1:] in BOX_CHARS:
+        s = s[:-1]
+    return s.strip()
+
+
+def input_box(lines):
+    """Claude's input box: a line starting with ❯ between two horizontal rules."""
+    for i in range(1, len(lines) - 1):
+        if lines[i].startswith("❯") and RULE_RE.match(lines[i - 1] or "") and \
+                any(RULE_RE.match(l or "") for l in lines[i + 1:i + 4]):
+            return True
+    return False
+
+
+def parse_screen(text):
+    """Work out what a pane is doing from its visible text.
+
+    Returns a dict: state in {prompt, busy, idle, shell, unknown}, plus for a
+    prompt: kind (bash/edit/other), header, body lines, command, options.
+    """
+    raw = text.splitlines()
+    while raw and not raw[-1].strip():
+        raw.pop()
+    lines = [clean_line(l) for l in raw]
+    tail = lines[-45:]
+    footer = "\n".join(lines[-8:])
+
+    # A permission prompt: a question followed by numbered options, near the bottom.
+    q_idx = None
+    for i in range(len(tail) - 1, -1, -1):
+        if QUESTION_RE.search(tail[i]):
+            q_idx = i
+            break
+    if q_idx is not None and len(tail) - q_idx <= 14:
+        options = []
+        for l in tail[q_idx + 1:]:
+            m = OPTION_RE.match(l)
+            if m:
+                options.append((int(m.group(1)), m.group(2).strip()))
+        if options and options[0][0] == 1 and options[0][1].lower().startswith("yes"):
+            # Body: lines above the question up to a rule, a transcript bullet or 16 lines.
+            body = []
+            for l in reversed(tail[max(0, q_idx - 16):q_idx]):
+                if RULE_RE.match(l) or l.startswith("⏺") or l.startswith("╭") or l.startswith("╰"):
+                    break
+                body.append(l)
+            body = [l for l in reversed(body)]
+            while body and not body[0]:
+                body.pop(0)
+            while body and not body[-1]:
+                body.pop()
+            header = body[0] if body else ""
+            content = body[1:]
+            while content and not content[0]:
+                content.pop(0)
+            hl = header.lower()
+            question = tail[q_idx]
+            if "bash" in hl or "command" in hl:
+                kind = "bash"
+            elif any(w in hl for w in ("edit", "create", "write", "overwrite")) or \
+                    re.search(r"make this edit|create \S+|write to", question, re.I):
+                kind = "edit"
+            else:
+                kind = "other"
+            # Command and its description sit on consecutive lines; anything
+            # before the first blank line is the command block.
+            block = []
+            for l in content:
+                if not l:
+                    break
+                block.append(l)
+            return {
+                "state": "prompt",
+                "kind": kind,
+                "header": header,
+                "question": question,
+                "body": content,
+                "command_block": block,
+                "options": options,
+            }
+
+    if "esc to interrupt" in footer or re.search(r"^[✻✶✳✢·✽*]\s+\S+….*\(", footer, re.M):
+        return {"state": "busy"}
+    if any(m in footer for m in CLAUDE_FOOTER_MARKERS) or input_box(lines[-12:]):
+        return {"state": "idle"}
+    last = next((l for l in reversed(raw) if l.strip()), "")
+    if SHELL_PROMPT_RE.search(last):
+        return {"state": "shell"}
+    return {"state": "unknown"}
+
+
+# --------------------------------------------------------------------------
+# Deciding on a prompt
+# --------------------------------------------------------------------------
+
+SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+
+
+def classify(prompt, policy, allow_edits=False):
+    """Return (decision, reason). decision is 'safe' or 'ask'."""
+    everything = "\n".join([prompt.get("header", ""), prompt.get("question", "")] + prompt.get("body", []))
+    kind = prompt.get("kind")
+
+    if kind == "edit":
+        if allow_edits or policy.get("edits") == "allow":
+            for pat in (r"\.env\b", r"\.ssh\b", r"id_rsa", r"\.git/", r"/etc/", r"\.claude/settings"):
+                if re.search(pat, everything):
+                    return "ask", "edit touches a sensitive path (%s)" % pat
+            return "safe", "file edit, and edits are allowed"
+        return "ask", "file edits need you (pass --allow-edits or set \"edits\": \"allow\")"
+
+    if kind != "bash":
+        return "ask", "not a shell command (%s)" % (prompt.get("header") or "unknown prompt")
+
+    block = prompt.get("command_block", [])
+    if not block:
+        return "ask", "couldn't read the command"
+    # One line of command plus at most one line of description. Longer means a
+    # multi-line command we can't separate from its description: send it to you.
+    if len(block) > 2:
+        return "ask", "multi-line command"
+    command = block[0]
+
+    for pat in policy["deny_patterns"]:
+        if re.search(pat, everything, re.I):
+            return "ask", "matches deny pattern %s" % pat
+
+    parts = [p for p in SPLIT_RE.split(command) if p.strip()]
+    if not parts:
+        return "ask", "empty command"
+    for part in parts:
+        part = re.sub(r"^(cd\s+\S+\s*)", "", part.strip()) or part.strip()
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            return "ask", "couldn't parse %r" % part
+        joined = " ".join(words)
+        if words and words[0] == "cd" and len(words) <= 2:
+            continue
+        if not any(joined == s or joined.startswith(s + " ") for s in policy["safe_commands"]):
+            return "ask", "%r isn't on the safe list" % short(part, 40)
+    return "safe", "every part is on the safe list"
+
+
+# --------------------------------------------------------------------------
+# Finding panes and sessions
+# --------------------------------------------------------------------------
+
+
+def live_claude_sessions():
+    """Claude session records cmux knows about, keyed by workspace id, live only."""
+    data = cmux("sessions", "--agent", "claude", "--all", "--json", check=False, json_out=False)
+    try:
+        records = json.loads(data).get("sessions", [])
+    except ValueError:
+        return {}
+    by_ws = {}
+    for r in records:
+        if pid_alive(r.get("pid")):
+            ws = r.get("workspace_id")
+            if ws:
+                by_ws.setdefault(ws, r)
+    return by_ws
+
+
+def list_panes(include_self=False):
+    tree = cmux("tree", "--all", json_out=True)
+    caller = (tree.get("caller") or {}).get("surface_ref")
+    sessions = live_claude_sessions()
+    panes = []
+    for win in tree.get("windows", []):
+        for ws in win.get("workspaces", []):
+            for pane in ws.get("panes", []):
+                for s in pane.get("surfaces", []):
+                    if s.get("type") != "terminal":
+                        continue
+                    if s.get("ref") == caller and not include_self:
+                        continue
+                    rec = sessions.get(ws.get("id"), {})
+                    panes.append({
+                        "n": len(panes) + 1,
+                        "surface": s.get("ref"),
+                        "workspace": ws.get("ref"),
+                        "workspace_id": ws.get("id"),
+                        "title": s.get("title") or ws.get("title") or "",
+                        "workspace_title": ws.get("title") or "",
+                        "session_id": rec.get("session_id"),
+                        "cwd": rec.get("cwd"),
+                        "self": s.get("ref") == caller,
+                    })
+    return panes
+
+
+def read_pane(surface, lines=60):
+    return cmux("read-screen", "--surface", surface, "--lines", str(lines))
+
+
+def resolve(target, panes=None):
+    panes = panes if panes is not None else list_panes()
+    t = str(target).strip()
+    if t.isdigit():
+        for p in panes:
+            if p["n"] == int(t):
+                return p
+    for p in panes:
+        if t in (p["surface"], p["workspace"], p["session_id"]):
+            return p
+    tl = t.lower()
+    hits = [p for p in panes if tl in p["title"].lower() or tl in p["workspace_title"].lower()
+            or tl in (p["cwd"] or "").lower() or (p["session_id"] or "").startswith(tl)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die("no pane matches %r. Run `conductor ls`." % target)
+    die("%r matches %d panes: %s. Be more specific." % (
+        target, len(hits), ", ".join("%d %s" % (p["n"], short(p["title"], 30)) for p in hits)))
+
+
+def session_files():
+    if not CLAUDE_PROJECTS.exists():
+        return []
+    return sorted(CLAUDE_PROJECTS.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def session_meta(path, max_lines=400):
+    cwd, title = None, None
+    try:
+        with open(path) as f:
+            for i, line in enumerate(f):
+                if i >= max_lines or (cwd and title):
+                    break
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                cwd = cwd or e.get("cwd")
+                if e.get("type") == "summary" and e.get("summary") and not title:
+                    title = e["summary"]
+                if not title and e.get("type") == "user":
+                    c = (e.get("message") or {}).get("content")
+                    if isinstance(c, list):
+                        c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
+                        title = c
+    except OSError:
+        pass
+    return {"session_id": path.stem, "cwd": cwd, "title": title or "",
+            "updated": dt.datetime.fromtimestamp(path.stat().st_mtime)}
+
+
+def find_session(session_id):
+    hits = [p for p in CLAUDE_PROJECTS.glob("*/%s*.jsonl" % session_id)] if CLAUDE_PROJECTS.exists() else []
+    if not hits:
+        die("no saved session starts with %r under %s" % (session_id, CLAUDE_PROJECTS))
+    if len(hits) > 1:
+        die("%r matches %d sessions; give more of the id" % (session_id, len(hits)))
+    return session_meta(hits[0])
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def describe(p):
+    info = parse_screen(read_pane(p["surface"]))
+    p.update(info)
+    return p
+
+
+def cmd_ls(args):
+    panes = [describe(p) for p in list_panes(include_self=args.all)]
+    if args.json:
+        print(json.dumps(panes, default=str, indent=2))
+        return EXIT_OK
+    if not panes:
+        print("No other terminal panes in cmux.")
+    for p in panes:
+        extra = ""
+        if p["state"] == "prompt":
+            extra = "  → %s: %s" % (p["kind"], short(" ".join(p.get("command_block") or [p.get("question", "")]), 60))
+        sid = (" " + p["session_id"][:8]) if p.get("session_id") else ""
+        print("%2d  %-7s %-20s %s%s%s" % (p["n"], p["state"], p["surface"], short(p["title"], 40), sid, extra))
+    if args.closed:
+        print()
+        cmd_sessions(argparse.Namespace(limit=args.closed, json=False))
+    return EXIT_OK
+
+
+def cmd_peek(args):
+    p = resolve(args.target)
+    print(read_pane(p["surface"], args.lines), end="")
+    return EXIT_OK
+
+
+def cmd_status(args):
+    p = describe(resolve(args.target))
+    print(json.dumps(p, default=str, indent=2))
+    return EXIT_OK
+
+
+def press(surface, key):
+    """Answer a dialog. cmux refuses keys into an open dialog unless forced; we only
+    call this after parse_screen has confirmed the dialog is a permission prompt."""
+    if key.isdigit():
+        cmux("send", "--force", "--surface", surface, key)
+    else:
+        cmux("send-key", "--force", "--surface", surface, key)
+
+
+def require_prompt(p):
+    if p.get("state") != "prompt":
+        die("pane %d (%s) has no permission prompt open; it is %s" % (p["n"], p["surface"], p.get("state")))
+
+
+def cmd_approve(args):
+    p = describe(resolve(args.target))
+    require_prompt(p)
+    key = "1"
+    if args.always:
+        second = dict(p["options"]).get(2, "")
+        if not second.lower().startswith("yes"):
+            die("this prompt has no \"don't ask again\" option")
+        key = "2"
+    press(p["surface"], key)
+    audit("approve" + ("-always" if args.always else ""), p["surface"],
+          short(" ".join(p.get("command_block") or [p["question"]]), 200))
+    print("Approved on %d %s: %s" % (p["n"], p["surface"], short(" ".join(p.get("command_block") or [p["question"]]), 80)))
+    return EXIT_OK
+
+
+def cmd_deny(args):
+    p = describe(resolve(args.target))
+    require_prompt(p)
+    press(p["surface"], "escape")
+    if args.reason:
+        time.sleep(0.6)
+        cmux("paste", "--surface", p["surface"], "--submit", args.reason)
+    audit("deny", p["surface"], short(" ".join(p.get("command_block") or [p["question"]]), 200) +
+          (" | reason: " + args.reason if args.reason else ""))
+    print("Denied on %d %s" % (p["n"], p["surface"]))
+    return EXIT_OK
+
+
+def cmd_send(args):
+    p = describe(resolve(args.target))
+    text = args.text if args.text != "-" else sys.stdin.read()
+    if p["state"] == "prompt" and not args.force:
+        die("pane %d is showing a permission prompt; typing now would answer it. "
+            "Approve or deny first, or pass --force." % p["n"])
+    if p["state"] == "shell" and not args.force:
+        die("pane %d is a plain shell, not Claude; typing would run a shell command. Pass --force to do it anyway." % p["n"])
+    cmux("paste", "--surface", p["surface"], "--submit", text)
+    audit("send", p["surface"], short(text, 200))
+    note = " (it's busy, so Claude will queue this)" if p["state"] == "busy" else ""
+    print("Sent to %d %s%s" % (p["n"], p["surface"], note))
+    return EXIT_OK
+
+
+def cmd_watch(args):
+    policy = load_policy()
+    seen = {}
+    last_state = {}
+    while True:
+        needs_you = []
+        for p in list_panes():
+            p = describe(p)
+            prev = last_state.get(p["surface"])
+            last_state[p["surface"]] = p["state"]
+            if p["state"] != "prompt":
+                if prev == "busy" and p["state"] == "idle":
+                    print("DONE      %d %s %s finished and is waiting" % (p["n"], p["surface"], short(p["title"], 40)), flush=True)
+                continue
+            fp = hashlib.sha1((p["surface"] + p["question"] + "\n".join(p["body"])).encode()).hexdigest()
+            decision, reason = classify(p, policy, allow_edits=args.allow_edits)
+            what = short(" ".join(p.get("command_block") or [p["question"]]), 90)
+            if decision == "safe" and args.auto:
+                press(p["surface"], "1")
+                audit("auto-approve", p["surface"], what + " | " + reason)
+                print("APPROVED  %d %s %s: %s" % (p["n"], p["surface"], p["kind"], what), flush=True)
+                continue
+            needs_you.append(p)
+            if seen.get(p["surface"]) != fp:
+                seen[p["surface"]] = fp
+                tag = "SAFE?" if decision == "safe" else "NEEDS YOU"
+                print("%-9s %d %s %s: %s  (%s)" % (tag, p["n"], p["surface"], p["kind"], what, reason), flush=True)
+        if args.once:
+            if not needs_you:
+                print("No prompts need you.")
+            return EXIT_NEEDS_YOU if needs_you else EXIT_OK
+        time.sleep(args.interval)
+
+
+def cmd_check(args):
+    """Dry-run the policy on a pane's prompt without touching it."""
+    p = describe(resolve(args.target))
+    require_prompt(p)
+    decision, reason = classify(p, load_policy(), allow_edits=args.allow_edits)
+    print("%s: %s" % (decision, reason))
+    return EXIT_OK
+
+
+def cmd_sessions(args):
+    live = {r.get("session_id") for r in live_claude_sessions().values()}
+    rows = []
+    for f in session_files():
+        if f.stem in live:
+            continue
+        rows.append(session_meta(f))
+        if len(rows) >= args.limit:
+            break
+    if getattr(args, "json", False):
+        print(json.dumps(rows, default=str, indent=2))
+        return EXIT_OK
+    print("Closed sessions (newest first):")
+    for r in rows:
+        print("  %s  %s  %-28s %s" % (r["session_id"][:8], r["updated"].strftime("%b %d %H:%M"),
+                                       short((r["cwd"] or "?").replace(str(Path.home()), "~"), 28),
+                                       short(r["title"], 50)))
+    return EXIT_OK
+
+
+def cmd_revive(args):
+    meta = find_session(args.session)
+    cwd = args.cwd or meta["cwd"]
+    if not cwd or not Path(cwd).is_dir():
+        die("don't know where session %s ran (got %r); pass --cwd" % (meta["session_id"], cwd))
+    sid = meta["session_id"]
+    if args.open:
+        cmd = "claude --resume %s" % sid
+        if args.task:
+            cmd += " " + shlex.quote(args.task)
+        cmux("new-workspace", "--name", "revived: " + short(meta["title"] or sid[:8], 40),
+             "--cwd", cwd, "--command", cmd)
+        audit("revive-open", sid, args.task or "")
+        print("Reopened %s in a new cmux workspace." % sid[:8])
+        return EXIT_OK
+    if not args.task:
+        die("give a task, or pass --open to reopen it interactively", EXIT_USAGE)
+    cmd = ["claude", "-p", "--resume", sid, args.task]
+    if args.permission_mode:
+        cmd[1:1] = ["--permission-mode", args.permission_mode]
+    for tool in args.allow or []:
+        cmd[1:1] = ["--allowedTools", tool]
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    log = STATE_DIR / ("revive-%s-%s.log" % (sid[:8], dt.datetime.now().strftime("%Y%m%d-%H%M%S")))
+    audit("revive", sid, args.task)
+    if args.wait:
+        with open(log, "w") as f:
+            p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            f.write(p.stdout)
+        print(p.stdout, end="")
+        return p.returncode
+    with open(log, "w") as f:
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+    print("Resumed %s in the background (pid %d). Output: %s" % (sid[:8], proc.pid, log))
+    return EXIT_OK
+
+
+def cmd_log(args):
+    path = STATE_DIR / "audit.log"
+    if not path.exists():
+        print("Nothing logged yet.")
+        return EXIT_OK
+    lines = path.read_text().splitlines()[-args.n:]
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="conductor", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version="conductor " + VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("ls", help="list panes and what each is doing")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--all", action="store_true", help="include this pane")
+    s.add_argument("--closed", type=int, nargs="?", const=10, default=0, help="also list N closed sessions")
+    s.set_defaults(fn=cmd_ls)
+
+    s = sub.add_parser("peek", help="print a pane's screen")
+    s.add_argument("target")
+    s.add_argument("--lines", type=int, default=40)
+    s.set_defaults(fn=cmd_peek)
+
+    s = sub.add_parser("status", help="parsed state of one pane, as JSON")
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("approve", help="say yes to a pane's permission prompt")
+    s.add_argument("target")
+    s.add_argument("--always", action="store_true", help="pick \"yes, and don't ask again\"")
+    s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("deny", help="say no to a pane's permission prompt")
+    s.add_argument("target")
+    s.add_argument("--reason", help="tell the session what to do instead")
+    s.set_defaults(fn=cmd_deny)
+
+    s = sub.add_parser("check", help="show what the policy would decide for a pane's prompt")
+    s.add_argument("target")
+    s.add_argument("--allow-edits", action="store_true")
+    s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("send", help="type an instruction into a pane and submit it")
+    s.add_argument("target")
+    s.add_argument("text", help="the message, or - to read stdin")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_send)
+
+    s = sub.add_parser("watch", help="watch every pane for prompts and finished work")
+    s.add_argument("--once", action="store_true", help="scan once; exit 3 if anything needs you")
+    s.add_argument("--auto", action="store_true", help="approve prompts the policy calls safe")
+    s.add_argument("--allow-edits", action="store_true", help="treat file edits as safe")
+    s.add_argument("--interval", type=float, default=3.0)
+    s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("sessions", help="list closed sessions you can revive")
+    s.add_argument("--limit", type=int, default=15)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_sessions)
+
+    s = sub.add_parser("revive", help="give a closed session a task, or reopen it")
+    s.add_argument("session", help="session id or its first few characters")
+    s.add_argument("task", nargs="?")
+    s.add_argument("--open", action="store_true", help="reopen it in a new cmux workspace")
+    s.add_argument("--wait", action="store_true", help="wait and print the result")
+    s.add_argument("--cwd")
+    s.add_argument("--permission-mode", choices=["default", "acceptEdits", "plan", "auto", "bypassPermissions"])
+    s.add_argument("--allow", action="append", metavar="TOOL", help="extra --allowedTools entry (repeatable)")
+    s.set_defaults(fn=cmd_revive)
+
+    s = sub.add_parser("log", help="show the audit log of everything conductor did")
+    s.add_argument("-n", type=int, default=30)
+    s.set_defaults(fn=cmd_log)
+
+    args = ap.parse_args(argv)
+    if not getattr(args, "fn", None):
+        ap.print_help()
+        return EXIT_USAGE
+    return args.fn(args) or EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
