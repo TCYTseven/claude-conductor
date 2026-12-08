@@ -33,7 +33,7 @@ export type FeedItem = { at: string; kind: string; text: string }
 
 export type Filter = { prs: string | null }
 
-export type Prefs = { autopilot: boolean; autoMerge: boolean; isRunning: boolean }
+export type Prefs = { autopilot: boolean; autoMerge: boolean; autoCommit: boolean; isRunning: boolean }
 
 declare module 'claude-code' {
   interface PluginState {

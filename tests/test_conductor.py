@@ -216,5 +216,72 @@ class TranscriptTests(unittest.TestCase):
             c.CLAUDE_PROJECTS = old
 
 
+def _transcript(lines, name="sid2"):
+    d = _Path(_tempfile.mkdtemp())
+    (d / "proj").mkdir()
+    (d / "proj" / (name + ".jsonl")).write_text("\n".join(_json.dumps(l) for l in lines) + "\n")
+    return d
+
+
+def _said(text, cwd="/tmp"):
+    return {"type": "user", "cwd": cwd, "message": {"content": text}}
+
+
+class AutoCommitTests(unittest.TestCase):
+    def check(self, command, commit_flow=True):
+        p = c.parse_screen(bash_prompt(command))
+        return c.classify(p, POLICY, commit_flow=commit_flow)[0]
+
+    def test_commit_flow_allows_committing_to_a_branch(self):
+        for cmd in ("git checkout -b readme-fix", "git add README.md && git commit -m 'Fix README'",
+                    "git push -u origin readme-fix", "gh pr create --fill", "git switch -c x/y"):
+            self.assertEqual(self.check(cmd), "safe", cmd)
+            self.assertEqual(self.check(cmd, commit_flow=False), "ask", cmd)
+
+    def test_commit_flow_still_guards_the_dangerous_parts(self):
+        for cmd in ("git push origin main", "git push -u origin master", "git push --force origin x",
+                    "git push -f origin x", "git push", "git commit --amend -m x", "git commit --no-verify -m x",
+                    "gh pr merge 3", "gh pr close 3", "git reset --hard", "rm -rf build"):
+            self.assertEqual(self.check(cmd), "ask", cmd)
+
+    def test_reads_the_latest_word_on_committing(self):
+        d = _transcript([_said("fix the header"), _said("hold off on commits for now")])
+        old, c.CLAUDE_PROJECTS = c.CLAUDE_PROJECTS, d
+        try:
+            cache = {}
+            self.assertTrue(c.told_not_to_commit("sid2", cache))
+            with open(d / "proj" / "sid2.jsonl", "a") as f:
+                f.write(_json.dumps(_said(c.COMMIT_NUDGE.format(repo="x", n=2, s="s"))) + "\n")
+            self.assertTrue(c.told_not_to_commit("sid2", cache))  # conductor's own nudge doesn't count
+            with open(d / "proj" / "sid2.jsonl", "a") as f:
+                f.write(_json.dumps(_said("ok go ahead and commit it")) + "\n")
+            self.assertFalse(c.told_not_to_commit("sid2", cache))
+        finally:
+            c.CLAUDE_PROJECTS = old
+
+    def test_the_nudge_itself_does_not_read_as_a_hold(self):
+        d = _transcript([_said("build the page"), _said(c.COMMIT_NUDGE.format(repo="x", n=1, s=""))])
+        old, c.CLAUDE_PROJECTS = c.CLAUDE_PROJECTS, d
+        try:
+            self.assertFalse(c.told_not_to_commit("sid2", {}))
+        finally:
+            c.CLAUDE_PROJECTS = old
+
+    def test_latest_cwd_follows_the_session_into_a_repo(self):
+        repo = _tempfile.mkdtemp()
+        d = _transcript([_said("hi", cwd="/"), _said("now in the repo", cwd=repo)])
+        old, c.CLAUDE_PROJECTS = c.CLAUDE_PROJECTS, d
+        try:
+            self.assertEqual(c.latest_cwd("sid2"), repo)
+        finally:
+            c.CLAUDE_PROJECTS = old
+
+    def test_a_typed_draft_is_not_the_hint(self):
+        rule = "─" * 40
+        self.assertTrue(c.has_draft([rule, "❯ yes merge this", rule]))
+        self.assertFalse(c.has_draft([rule, '❯ Try "create a util logging.py that…"', rule]))
+        self.assertFalse(c.has_draft([rule, "❯ ", rule]))
+
+
 if __name__ == "__main__":
     unittest.main()

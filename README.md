@@ -37,6 +37,7 @@ Type `/conductor-dashboard` and that session becomes the **orchestrator**. It:
 - **Shows every session** as a card (working, done, needs you). Click one to jump there.
 - **Allows safe prompts** (tests, reads, builds) for you, and asks you about risky ones (pushes, deletes, deploys).
 - **Merges your PRs** once checks pass, and sends failing ones back to the session that opened them.
+- **Auto-commits** (if you turn it on): a session that finishes with uncommitted work is asked to commit it to a new branch and open a PR, unless you told it not to.
 - **Takes orders in plain words**: "stop merging PRs", "ask me about every prompt", "what is the web session doing?"
 
 `/conductor-dashboard stop` turns it off.
@@ -60,6 +61,7 @@ $ conductor ls
 | `conductor send <t> "…"` | Give it an instruction |
 | `conductor watch --auto` | Keep approving safe prompts |
 | `conductor prs --merge` | Merge PRs your sessions shipped |
+| `conductor commits --nudge` | Ask idle sessions to commit their work to a PR |
 | `conductor revive <id> "task"` | Give a closed session a new task |
 | `conductor log` | Everything conductor has done |
 

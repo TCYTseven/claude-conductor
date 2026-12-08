@@ -85,6 +85,9 @@ DEFAULT_POLICY = {
     "settle_minutes": 3,          # wait this long after a PR's last update before merging
     "pr_scan_seconds": 60,        # how often to ask GitHub
     "skip_labels": ["wip", "do-not-merge", "no-automerge", "hold"],
+    # Auto-commit: when a session finishes with uncommitted changes (and nobody told it
+    # not to commit), ask it to commit to a new branch, push and open a PR.
+    "auto_commit": False,
     # Anything else (MCP tools, web fetches, unknown prompts): always "ask".
 }
 
@@ -100,7 +103,8 @@ def load_policy():
             policy[key] = list(user.get(key, policy[key])) + list(user.get("extra_" + key, []))
         if user.get("edits") in ("ask", "allow"):
             policy["edits"] = user["edits"]
-        for key in ("auto_merge", "merge_method", "settle_minutes", "pr_scan_seconds", "skip_labels"):
+        for key in ("auto_merge", "auto_commit", "merge_method", "settle_minutes", "pr_scan_seconds",
+                    "skip_labels"):
             if key in user:
                 policy[key] = user[key]
     return policy
@@ -185,11 +189,22 @@ def clean_line(line):
 
 def input_box(lines):
     """Claude's input box: a line starting with ❯ between two horizontal rules."""
+    return input_line(lines) is not None
+
+
+def input_line(lines):
+    """The text in Claude's input box ("" when empty), or None if there is no box."""
     for i in range(1, len(lines) - 1):
         if lines[i].startswith("❯") and RULE_RE.match(lines[i - 1] or "") and \
                 any(RULE_RE.match(l or "") for l in lines[i + 1:i + 4]):
-            return True
-    return False
+            return lines[i][1:].strip()
+    return None
+
+
+def has_draft(lines):
+    """True if the person has typed something into the input box (not the "Try …" hint)."""
+    text = input_line(lines[-12:])
+    return bool(text) and not text.startswith('Try "')
 
 
 def parse_screen(text):
@@ -262,7 +277,7 @@ def parse_screen(text):
     if "esc to interrupt" in footer or re.search(r"^[✻✶✳✢·✽*]\s+\S+….*\(", footer, re.M):
         return {"state": "busy"}
     if any(m in footer for m in CLAUDE_FOOTER_MARKERS) or input_box(lines[-12:]):
-        return {"state": "idle"}
+        return {"state": "idle", "draft": has_draft(lines)}
     last = next((l for l in reversed(raw) if l.strip()), "")
     if SHELL_PROMPT_RE.search(last):
         return {"state": "shell"}
@@ -275,8 +290,23 @@ def parse_screen(text):
 
 SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
 
+# With auto-commit on, the commands that commit work to a new branch and open a PR
+# are allowed too. Everything else in the deny list still applies (--force, -f,
+# --no-verify, $(…), redirects, …), and pushing to main/master never is.
+COMMIT_FLOW_RELAXED = (r"\bgit\s+push\b", r"\bgit\s+commit\b",
+                       r"\bgh\s+(pr\s+(merge|close|create)|release|repo\s+(delete|create|edit)|secret|api)\b")
+COMMIT_FLOW_DENY = (r"\bgh\s+(pr\s+(merge|close)|release|repo\s+(delete|create|edit)|secret|api)\b",
+                    r"--amend\b", r"\bgit\s+push\b.*(\s|:)(main|master|HEAD)\b")
+COMMIT_FLOW_RE = [re.compile(x) for x in (
+    r"^git add( |$)",
+    r"^git commit( |$)",
+    r"^git (checkout -b|switch -c) [\w./-]+$",
+    r"^git push( -u| --set-upstream)? origin [\w./-]+$",
+    r"^gh pr create( |$)",
+)]
 
-def classify(prompt, policy, allow_edits=False):
+
+def classify(prompt, policy, allow_edits=False, commit_flow=False):
     """Return (decision, reason). decision is 'safe' or 'ask'."""
     everything = "\n".join([prompt.get("header", ""), prompt.get("question", "")] + prompt.get("body", []))
     kind = prompt.get("kind")
@@ -301,7 +331,10 @@ def classify(prompt, policy, allow_edits=False):
         return "ask", "multi-line command"
     command = block[0]
 
-    for pat in policy["deny_patterns"]:
+    deny = list(policy["deny_patterns"])
+    if commit_flow:
+        deny = [d for d in deny if d not in COMMIT_FLOW_RELAXED] + list(COMMIT_FLOW_DENY)
+    for pat in deny:
         if re.search(pat, everything, re.I):
             return "ask", "matches deny pattern %s" % pat
 
@@ -317,9 +350,11 @@ def classify(prompt, policy, allow_edits=False):
         joined = " ".join(words)
         if words and words[0] == "cd" and len(words) <= 2:
             continue
+        if commit_flow and any(r.match(joined) for r in COMMIT_FLOW_RE):
+            continue
         if not any(joined == s or joined.startswith(s + " ") for s in policy["safe_commands"]):
             return "ask", "%r isn't on the safe list" % short(part, 40)
-    return "safe", "every part is on the safe list"
+    return "safe", "every part is on the safe list" + (" (or commits to a branch)" if commit_flow else "")
 
 
 # --------------------------------------------------------------------------
@@ -756,6 +791,29 @@ def prs_created_in(session_id, cache):
     return list(prs)
 
 
+def latest_cwd(session_id, tail_bytes=262144):
+    """The folder a session is working in now: the last cwd in its transcript.
+    A session that cd'd into a repo after starting has a different one than cmux records."""
+    path = transcript_path(session_id)
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, path.stat().st_size - tail_bytes))
+            data = f.read()
+    except OSError:
+        return None
+    for raw in reversed(data.splitlines()):
+        m = re.search(rb'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+        if m:
+            try:
+                cwd = json.loads(b'"' + m.group(1) + b'"')
+            except ValueError:
+                continue
+            return cwd if Path(cwd).is_dir() else None
+    return None
+
+
 def pr_for_branch(cwd):
     """The open PR for the branch a session's folder has checked out, if any."""
     if not cwd or not Path(cwd).is_dir():
@@ -785,9 +843,10 @@ def session_prs(panes):
             continue
         for key in prs_created_in(sid, cache):
             found.setdefault(key, p)
-        b = pr_for_branch(p.get("cwd"))
-        if b:
-            found.setdefault(b, p)
+        for cwd in dict.fromkeys(x for x in (latest_cwd(sid), p.get("cwd")) if x):
+            b = pr_for_branch(cwd)
+            if b:
+                found.setdefault(b, p)
     live = {p.get("session_id") for p in panes}
     st = load_state()
     st["transcripts"] = {k: v for k, v in cache.items() if k in live}
@@ -915,7 +974,8 @@ def scan_prs(panes, policy, do_merge=False, do_notify=False, events=None):
                 history[key] = {"final": True, "row": row, "at": time.time()}
         elif action == "fix" and do_notify:
             fp = "%s@%s" % (key, pr.get("headRefOid", ""))
-            if notified.get(fp) != reason and owner.get("state") == "idle":
+            if notified.get(fp) != reason and owner.get("state") == "idle" and \
+                    not owner.get("self") and not owner.get("draft"):
                 msg = ("Your PR %s (%s) can't merge yet: %s. Please fix it and push. Conductor merges it "
                        "automatically once checks pass and there are no conflicts.") % (
                     pr.get("url", key), pr.get("title", ""), reason)
@@ -935,7 +995,7 @@ def scan_prs(panes, policy, do_merge=False, do_notify=False, events=None):
 
 def cmd_prs(args):
     policy = load_policy()
-    panes = [describe(p) for p in list_panes()]
+    panes = [describe(p) for p in list_panes(include_self=True)]
     rows = scan_prs(panes, policy, do_merge=args.merge, do_notify=args.notify)
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -962,6 +1022,150 @@ def cmd_merge(args):
 
 
 # --------------------------------------------------------------------------
+# Auto-commit
+# --------------------------------------------------------------------------
+
+# The person telling a session to hold off ("don't commit", "no commits yet", "hold off on
+# committing", "don't push") and, later, changing their mind ("go ahead and commit").
+NO_COMMIT_RE = re.compile(
+    r"\b(don'?t|do\s+not|never|no|stop|without|hold\s+off(\s+on)?|wait\s+(on|before|to))\b"
+    r"[\w\s,']{0,25}?\b(commit(s|ting)?|push(es|ing)?|pr|prs|pull\s+requests?)\b", re.I)
+YES_COMMIT_RE = re.compile(
+    r"\b(go\s+ahead|yes|ok(ay)?|please|now|you\s+can)\b[\w\s,']{0,25}?\b(commit|push|ship|open\s+a\s+pr)\b"
+    r"|^\s*(commit|ship|push)\b", re.I)
+
+
+def user_texts(entry):
+    """What the person typed in one transcript entry (not tool results or system notes)."""
+    if entry.get("type") != "user" or entry.get("isMeta"):
+        return []
+    c = (entry.get("message") or {}).get("content")
+    if isinstance(c, str):
+        texts = [c]
+    elif isinstance(c, list):
+        texts = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"]
+    else:
+        texts = []
+    # Skip system notes and conductor's own messages (its nudge says "unless the user told you not to commit").
+    return [t for t in texts if t.strip() and not t.lstrip().startswith(("<", "Conductor", "Your PR "))]
+
+
+def told_not_to_commit(session_id, cache):
+    """True if the person's latest word on committing in this session was "don't".
+    Reads the transcript incrementally, like prs_created_in."""
+    path = transcript_path(session_id)
+    if not path:
+        return False
+    rec = cache.setdefault(session_id, {"offset": 0, "hold": False})
+    size = path.stat().st_size
+    if size < rec["offset"]:
+        rec.update(offset=0, hold=False)
+    with open(path, "rb") as f:
+        f.seek(rec["offset"])
+        data = f.read()
+    cut = data.rfind(b"\n") + 1
+    hold = rec["hold"]
+    for raw in data[:cut].splitlines():
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        for t in user_texts(e):
+            if NO_COMMIT_RE.search(t):
+                hold = True
+            elif YES_COMMIT_RE.search(t):
+                hold = False
+    rec.update(offset=rec["offset"] + cut, hold=hold)
+    return hold
+
+
+def uncommitted(cwd):
+    """(repo root, changed paths, fingerprint) for a git folder with uncommitted work, else None."""
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    code, root, _ = run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], timeout=5)
+    if code != 0:
+        return None
+    root = root.strip()
+    gitdir = Path(root) / ".git"
+    if any((gitdir / x).exists() for x in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD")):
+        return None  # in the middle of something; leave it alone
+    code, status, _ = run(["git", "-C", root, "status", "--porcelain"], timeout=10)
+    if code != 0 or not status.strip():
+        return None
+    _, head, _ = run(["git", "-C", root, "rev-parse", "HEAD"], timeout=5)
+    fp = hashlib.sha1((head.strip() + "\n" + status).encode()).hexdigest()[:16]
+    return root, [l[3:] for l in status.splitlines() if l.strip()], fp
+
+
+COMMIT_NUDGE = (
+    "Conductor (auto-commit is on): {repo} has {n} uncommitted change{s}. Unless the user told you "
+    "not to commit, commit your work now: if you're on main or master, make a new branch first; "
+    "commit with a clear message, push the branch, and open a PR with `gh pr create`. Conductor "
+    "merges it once its checks pass. If the user did say not to commit, ignore this.")
+
+
+def scan_uncommitted(panes, events, do_nudge=True):
+    """Ask idle sessions sitting on uncommitted work to commit it to a branch and open a PR.
+    Once per state of the folder, never over a draft, never when told to hold off."""
+    state = load_state()
+    cache = state.get("commit_holds", {})
+    nudged = state.get("nudged", {})
+    rows = []
+    for p in panes:
+        sid = p.get("session_id")
+        if not sid or p.get("self") or p.get("state") != "idle" or p.get("draft"):
+            continue
+        found = None
+        for cwd in dict.fromkeys(x for x in (latest_cwd(sid), p.get("cwd")) if x):
+            found = uncommitted(cwd)
+            if found:
+                break
+        if not found:
+            continue
+        root, paths, fp = found
+        row = {"surface": p.get("surface"), "title": p.get("title"), "repo": root, "changes": len(paths)}
+        if told_not_to_commit(sid, cache):
+            row["action"] = "hold"
+        elif nudged.get(sid) == fp:
+            row["action"] = "asked"
+        else:
+            row["action"] = "ask"
+            if do_nudge:
+                name = Path(root).name
+                msg = COMMIT_NUDGE.format(repo=name, n=len(paths), s="" if len(paths) == 1 else "s")
+                cmux("paste", "--surface", p["surface"], "--submit", msg, check=False)
+                nudged[sid] = fp
+                audit("commit-nudge", p["surface"], "%s: %d changes" % (root, len(paths)))
+                events.append({"kind": "commit", "text": "Asked %s to commit %d change%s in %s" % (
+                    short(p.get("title", ""), 24), len(paths), "" if len(paths) == 1 else "s", name)})
+                row["action"] = "asked"
+        rows.append(row)
+    live = {p.get("session_id") for p in panes}
+    state = load_state()
+    state["commit_holds"] = {k: v for k, v in cache.items() if k in live}
+    state["nudged"] = {k: v for k, v in nudged.items() if k in live}
+    save_state(state)
+    return rows
+
+
+def cmd_commits(args):
+    panes = [describe(p) for p in list_panes()]
+    rows = scan_uncommitted(panes, [], do_nudge=args.nudge)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return EXIT_OK
+    if not rows:
+        print("No idle session has uncommitted work.")
+    words = {"hold": "told not to commit", "ask": "would ask it to commit", "asked": "asked to commit"}
+    for r in rows:
+        print("  %-24s %3d changes  %-28s %s" % (short(r["title"] or r["surface"], 24), r["changes"],
+                                                 short(r["repo"].replace(str(Path.home()), "~"), 28),
+                                                 words.get(r["action"], r["action"])))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------
 # tick: one full pass, for the dashboard
 # --------------------------------------------------------------------------
 
@@ -972,14 +1176,20 @@ def cmd_tick(args):
     Prints one JSON object the dashboard draws from.
     """
     policy = load_policy()
+    commit_on = args.commit or bool(policy.get("auto_commit"))
     events = []
-    panes = []
-    for p in list_panes():
+    panes, owners = [], []
+    for p in list_panes(include_self=True):
         p = describe(p)
         item = {k: p.get(k) for k in ("n", "surface", "title", "session_id", "cwd", "state", "kind",
-                                       "question", "command_block")}
+                                       "question", "command_block", "draft", "self")}
+        if p.get("self"):
+            # The orchestrator itself: not a card and never auto-approved, but the PRs it
+            # opens are its own and get merged like any other session's.
+            owners.append(item)
+            continue
         if p["state"] == "prompt":
-            decision, reason = classify(p, policy)
+            decision, reason = classify(p, policy, commit_flow=commit_on)
             what = short(" ".join(p.get("command_block") or [p.get("question", "")]), 90)
             item.update(decision=decision, reason=reason, what=what)
             if decision == "safe" and args.auto:
@@ -989,13 +1199,17 @@ def cmd_tick(args):
                     p.get("kind"), short(p["title"], 24), short(what, 50))})
                 item.update(state="busy", decision="approved")
         panes.append(item)
+        owners.append(item)
+
+    if commit_on:
+        scan_uncommitted(panes, events)
 
     state = load_state()
     last = state.get("pr_scan_at", 0)
     interval = float(policy.get("pr_scan_seconds", 60))
     prs = state.get("prs", [])
     if args.prs and (args.force_prs or time.time() - last >= interval):
-        prs = scan_prs([dict(p, **{"state": p["state"]}) for p in panes], policy,
+        prs = scan_prs([dict(p) for p in owners], policy,
                        do_merge=args.merge, do_notify=args.merge, events=events)
         state = load_state()
         state.update(prs=prs, pr_scan_at=time.time())
@@ -1008,6 +1222,7 @@ def cmd_tick(args):
         "pr_scan_at": dt.datetime.fromtimestamp(last).strftime("%H:%M:%S") if last else None,
         "events": events,
         "policy": {"edits": policy.get("edits"), "auto_merge": policy.get("auto_merge"),
+                   "auto_commit": commit_on,
                    "merge_method": policy.get("merge_method")},
     }))
     return EXIT_OK
@@ -1090,6 +1305,11 @@ def main(argv=None):
     s.add_argument("--notify", action="store_true", help="tell the owning session to fix failing ones")
     s.set_defaults(fn=cmd_prs)
 
+    s = sub.add_parser("commits", help="idle sessions sitting on uncommitted work")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--nudge", action="store_true", help="ask them to commit to a branch and open a PR")
+    s.set_defaults(fn=cmd_commits)
+
     s = sub.add_parser("merge", help="merge one PR now")
     s.add_argument("pr", help="owner/repo#number")
     s.add_argument("--method", choices=["merge", "squash", "rebase"])
@@ -1100,6 +1320,8 @@ def main(argv=None):
     s.add_argument("--prs", action="store_true", help="also scan PRs (throttled by pr_scan_seconds)")
     s.add_argument("--merge", action="store_true", help="merge ready PRs and send failing ones back")
     s.add_argument("--force-prs", action="store_true", help="scan PRs now, ignoring the throttle")
+    s.add_argument("--commit", action="store_true",
+                   help="ask idle sessions with uncommitted work to commit it to a branch and open a PR")
     s.set_defaults(fn=cmd_tick)
 
     args = ap.parse_args(argv)
