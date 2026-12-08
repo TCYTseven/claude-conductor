@@ -1,5 +1,6 @@
 ---
-name: conductor
+name: cmux-conductor
+user-invocable: false
 description: Run your other Claude Code sessions from this one. Lists every cmux pane and what it is doing, approves or denies their permission prompts by a safety policy, types new instructions into them, watches for finished work, and resumes closed sessions with a new task. Use when the user wants a master or orchestrator session, asks to check on, approve, answer, message or unblock their other sessions, or to restart a session they closed.
 ---
 
@@ -11,7 +12,7 @@ Check it is installed: `conductor --version`. If not, tell the user to run `./in
 
 ## The dashboard
 
-When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conduct`. The dashboard is a live pane that refreshes every 4 seconds: it approves prompts the policy calls safe, lists the ones that need the user with Approve/Deny buttons (`y`/`n`), and merges the PRs live sessions shipped once checks pass (`a` toggles autopilot, `m` toggles auto-merge). If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
+When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conductor-dashboard`. The dashboard is a full-width block in the conversation that refreshes every 4 seconds: it allows prompts the policy calls safe, shows the ones that need the user with Allow / Don't allow buttons, and merges the PRs live sessions shipped once checks pass. To change whether it auto-merges PRs or auto-allows safe prompts, the user types `/conductor-dashboard settings` and answers Yes/No; `/conductor-dashboard stop` turns it off. If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
 
 ## Commands
 
