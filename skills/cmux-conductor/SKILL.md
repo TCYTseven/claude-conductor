@@ -12,7 +12,7 @@ Check it is installed: `conductor --version`. If not, tell the user to run `./in
 
 ## The dashboard
 
-When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conductor-dashboard`. The dashboard is a full-width block in the conversation that refreshes every 4 seconds: it allows prompts the policy calls safe, shows the ones that need the user with Allow / Don't allow buttons, and merges the PRs live sessions shipped once checks pass. To change whether it auto-merges PRs or auto-allows safe prompts, the user types `/conductor-dashboard settings` and answers Yes/No; `/conductor-dashboard stop` turns it off. If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
+When the user says "open conductor", "open the dashboard" or wants to watch all their sessions, call the `mcp__conductor__open_dashboard` tool if it is available (it comes from the conductor plugin), or tell them to type `/conductor-dashboard`. The dashboard is a full-width block in the conversation that refreshes every 4 seconds: it allows prompts the policy calls safe, shows the ones that need the user with Allow / Don't allow buttons, and merges the PRs live sessions shipped once checks pass. The session that opened it is the orchestrator. When the user tells it to change what it does on its own ("stop merging PRs", "ask me about every prompt", "turn auto-merge back on"), call the `mcp__conductor__set_settings` tool with `auto_merge` and/or `auto_allow`. The user can also click the settings on the dashboard or run `/conductor-dashboard settings`; `/conductor-dashboard stop` turns it off. If the plugin isn't installed, tell the user to run `/plugin install conductor --marketplace TCYTseven/claude-conductor`.
 
 ## Commands
 
@@ -22,6 +22,7 @@ When the user says "open conductor", "open the dashboard" or wants to watch all 
 | Read a pane's screen | `conductor peek <target> [--lines 80]` |
 | What would the policy decide | `conductor check <target>` |
 | Approve a prompt | `conductor approve <target>` (`--always` picks option 2: "don't ask again" or "accept edits") |
+| Jump to a session in cmux | `conductor show <target>` |
 | Deny a prompt | `conductor deny <target> --reason "do X instead"` |
 | Give a session an instruction | `conductor send <target> "text"` |
 | Scan everything once | `conductor watch --once` (exit 3 = something needs the user) |

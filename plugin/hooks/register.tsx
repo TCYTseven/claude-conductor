@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { FeedItem, Pane, PullRequest, Prefs, Snapshot } from '../types'
+import type { FeedItem, Filter, Pane, PullRequest, Prefs, Snapshot } from '../types'
 
 // The dashboard is a view over the `conductor` CLI (github.com/TCYTseven/claude-conductor):
 // every few seconds it runs `conductor tick`, which reads each cmux pane, approves
@@ -22,6 +22,8 @@ const settings = atom(
 )
 // The id of the dashboard block now in the conversation; older blocks fold to one line.
 const row = atom({ plugin: 'conductor', key: 'row' } as const, null, { shape: 'row-1' })
+// Which PR step the person clicked to narrow the list to; null shows them all.
+const filter = atom({ plugin: 'conductor', key: 'filter' } as const, { prs: null }, { shape: 'filter-1' })
 
 // Plain words for what each session is doing.
 const SESSION_LOOK: Record<Pane['state'], { dot: string; color: string; label: string }> = {
@@ -196,6 +198,33 @@ async function askSettings($: EngineInterface): Promise<string> {
   return `Saved. Auto-merge PRs: ${autoMerge ? 'yes' : 'no'}. Allow safe prompts for you: ${autopilot ? 'yes' : 'no'}.`
 }
 
+// A Button only takes presses on its text, so pad each line to the box's width:
+// then a click anywhere inside the box lands on it.
+function block(lines: string[], width: number, center = false): string {
+  return lines
+    .map(l => {
+      const t = cut(l, width)
+      if (!center) return t.padEnd(width)
+      const left = Math.floor((width - t.length) / 2)
+      return (' '.repeat(Math.max(0, left)) + t).padEnd(width)
+    })
+    .join('\n')
+}
+
+async function openUrl($: EngineInterface, url: string | undefined) {
+  if (!url) return
+  const ran = await $.process.run(['open', url], { timeoutMs: 10000 }).catch(() => undefined)
+  if (!ran || ran.exitCode !== 0) await $.process.run(['xdg-open', url], { timeoutMs: 10000 }).catch(() => undefined)
+}
+
+async function toggle($: EngineInterface, change: Partial<Prefs>) {
+  await saveSettings($, change)
+  const s: Prefs = await read($, settings)
+  await log($, 'setting', change.autoMerge !== undefined
+    ? (s.autoMerge ? 'Auto-merge is on' : 'Auto-merge is off: PRs wait for you')
+    : (s.autopilot ? 'Auto-allow is on' : 'Auto-allow is off: every prompt waits for you'))
+}
+
 async function act($: EngineInterface, argv: string[], note: string) {
   const ran = await $.process.run([BIN, ...argv], { timeoutMs: 60000 })
   await log($, ran.exitCode === 0 ? 'manual' : 'error',
@@ -214,6 +243,19 @@ export const register: Register = on => {
       description:
         'Open the Conductor dashboard in the conversation. It shows every Claude Code session in cmux and what each is doing, approves permission prompts its safety policy calls safe, shows the ones that need the user, and merges the pull requests live sessions shipped once their checks pass. Call this when the user asks to open conductor, the dashboard, or to see/watch all their sessions.',
       inputSchema: { type: 'object', properties: {} },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'set_settings',
+      description:
+        'Change what Conductor (the orchestrator in this session) does on its own. auto_merge: merge the PRs the user\'s sessions open once every check passes. auto_allow: approve permission prompts its safety policy calls safe (risky ones always go to the user). Call this when the user says things like "stop merging PRs", "pause auto-merge", "don\'t approve anything", "ask me about every prompt" or "turn auto-merge back on". Leave out a field to keep it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          auto_merge: { type: 'boolean', description: 'true to merge ready PRs automatically, false to leave them for the user' },
+          auto_allow: { type: 'boolean', description: 'true to approve safe prompts automatically, false to send every prompt to the user' },
+        },
+      },
       isDeferred: false,
     })
     // A reload keeps the dashboard's state but not its timer: pick it back up.
@@ -239,12 +281,72 @@ export const register: Register = on => {
       return { text: 'Conductor stopped. Nothing is allowed or merged until you open it again.' }
     }
     await openDashboard($)
-    return { text: `Conductor is on. Change what it does with /${COMMAND} settings.` }
+    return { text: "Conductor is on. Talk to me here to change what it does, like \"stop merging PRs\"." }
   })
 
   on('tool.run', { tool: 'mcp__conductor__open_dashboard' }, async $ => {
     await openDashboard($)
     return { result: `The Conductor dashboard is open in the conversation and refreshes every few seconds. The user can change auto-merge and auto-allow with /${COMMAND} settings.` }
+  })
+
+  on('tool.run', { tool: 'mcp__conductor__set_settings' }, async ($, e) => {
+    const args = e as unknown as { auto_merge?: unknown; auto_allow?: unknown; input?: { auto_merge?: unknown; auto_allow?: unknown } }
+    const merge = args.auto_merge ?? args.input?.auto_merge
+    const allow = args.auto_allow ?? args.input?.auto_allow
+    const change: Partial<Prefs> = {}
+    if (typeof merge === 'boolean') change.autoMerge = merge
+    if (typeof allow === 'boolean') change.autopilot = allow
+    if (Object.keys(change).length) await saveSettings($, change)
+    const now: Prefs = await read($, settings)
+    const text = `Auto-merge ${now.autoMerge ? 'on' : 'off'}, auto-allow ${now.autopilot ? 'on' : 'off'}`
+    await log($, 'setting', text)
+    return { result: `${text}.` }
+  })
+
+  // A slim bar above the prompt with the same controls. Blocks in the conversation
+  // take clicks but never the keyboard; this bar does: ctrl+x tab focuses it, then
+  // Tab / arrows walk its buttons and Enter presses one.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.plugin !== 'conductor' || e.props.hasSurvey) return next(e)
+    const current: string | null = await read($, row)
+    if (!current) return next(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const data: Snapshot | null = await read($, snap)
+    const s: Prefs = await read($, settings)
+    const panes = (data?.panes ?? []).filter(p => p.state !== 'shell')
+    const waiting = panes.filter(p => p.state === 'prompt' && p.decision !== 'approved')
+    const first = waiting[0]
+    return (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+        <Text bold color="claude">Conductor</Text>
+        <Button key="bar-merge" plain onPress={() => toggle($, { autoMerge: !s.autoMerge })}>
+          <Text color={s.autoMerge ? 'success' : 'inactive'}>{s.autoMerge ? '●' : '○'}</Text> auto-merge
+        </Button>
+        <Button key="bar-allow" plain onPress={() => toggle($, { autopilot: !s.autopilot })}>
+          <Text color={s.autopilot ? 'success' : 'inactive'}>{s.autopilot ? '●' : '○'}</Text> auto-allow
+        </Button>
+        {first && <Text color="permission">· {cut(sessionName(first), 18)}: {cut(first.what ?? '', 24)}</Text>}
+        {first && (
+          <Button key="bar-approve" variant="primary"
+            onPress={() => act($, ['approve', first.surface], `You allowed: ${cut(first.what ?? '', 50)} (${cut(sessionName(first), 24)})`)}>
+            Allow
+          </Button>
+        )}
+        {first && (
+          <Button key="bar-deny"
+            onPress={() => act($, ['deny', first.surface], `You said no to: ${cut(first.what ?? '', 50)} (${cut(sessionName(first), 24)})`)}>
+            Don't allow
+          </Button>
+        )}
+        <Text dimColor>· go to</Text>
+        {panes.slice(0, 6).map(p => (
+          <Button key={`bar-go-${p.surface}`} plain dimColor
+            onPress={() => act($, ['show', p.surface], `Opened ${cut(sessionName(p), 30)}`)}>
+            {cut(sessionName(p), 16)}
+          </Button>
+        ))}
+      </Box>
+    )
   })
 
   on('ui.render', { component: 'Placed' }, async ($, e, next) => {
@@ -258,59 +360,64 @@ export const register: Register = on => {
     const data: Snapshot | null = await read($, snap)
     const items: FeedItem[] = await read($, feed)
     const s: Prefs = await read($, settings)
+    const f: Filter = await read($, filter)
     const W = Math.max(40, (e.viewport?.columns ?? 100) - 2)
     const inner = W - 4
 
     const panes = data?.panes ?? []
-    const claudes = panes.filter(p => p.state !== 'shell')
     const waiting = panes.filter(p => p.state === 'prompt' && p.decision !== 'approved')
     const working = panes.filter(p => p.state === 'busy')
     const prs: PullRequest[] = data?.prs ?? []
     const count = (st: Stage) => prs.filter(p => stageOf(p) === st).length
-
-    // at-a-glance tiles
-    const tiles = [
-      { n: claudes.length, label: 'sessions', color: 'text' },
-      { n: working.length, label: 'working', color: 'claude' },
-      { n: waiting.length, label: 'need you', color: waiting.length ? 'permission' : 'inactive' },
-      { n: count('merged'), label: 'PRs merged', color: 'merged' },
-    ]
-    const tileW = Math.max(12, Math.floor((inner - 3) / 4))
 
     // session cards, up to four across
     const perRow = Math.max(1, Math.min(4, Math.floor(inner / 30)))
     const cardW = Math.floor((inner - (perRow - 1)) / perRow)
     const cards = [...panes].sort((a, b) => STATE_RANK[a.state] - STATE_RANK[b.state])
 
-    // PR flow: checking ──▶ ready ──▶ merged
+    // PR flow: checking ──▶ ready ──▶ merged, each step a filter
     const steps: { st: Stage; label: string }[] = [
       { st: 'checking', label: 'Checking' },
       { st: 'ready', label: 'Ready' },
       { st: 'merged', label: 'Merged' },
     ]
-    const stepW = Math.max(10, Math.min(18, Math.floor((inner - 20) / 4)))
-    const shownPrs = [...prs].sort((a, b) => STAGE_RANK[stageOf(a)] - STAGE_RANK[stageOf(b)]).slice(0, 6)
+    if (count('stuck') > 0) steps.push({ st: 'stuck', label: 'Needs a fix' })
+    const stepW = Math.max(12, Math.min(20, Math.floor((inner - 20) / 4)))
+    const listed = prs.filter(p => !f.prs || stageOf(p) === f.prs)
+    const shownPrs = [...listed].sort((a, b) => STAGE_RANK[stageOf(a)] - STAGE_RANK[stageOf(b)]).slice(0, 6)
 
-    const stepBox = (step: { st: Stage; label: string }) => {
-      const look = STAGE_LOOK[step.st]
-      const n = count(step.st)
-      return (
-        <Box key={`step-${step.st}`} borderStyle="round" borderColor={n ? look.color : undefined} borderDimColor={!n}
-          flexDirection="column" alignItems="center" width={stepW}>
-          <Text bold color={n ? look.color : 'inactive'}>{String(n)}</Text>
-          <Text dimColor={!n}>{step.label}</Text>
-        </Box>
-      )
-    }
+    // what the orchestrator is up to, in one line
+    const summary = [
+      `watching ${panes.filter(p => p.state !== 'shell').length} sessions`,
+      working.length ? `${working.length} working` : '',
+      waiting.length ? `${waiting.length} waiting for you` : '',
+      count('merged') ? `${count('merged')} PRs merged` : '',
+    ].filter(Boolean).join(' · ')
 
     return (
       <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} width={W} gap={1}>
-        <Box flexDirection="row" justifyContent="space-between">
-          <Text>
-            <Text bold color="claude">Conductor</Text>
-            <Text dimColor>  all your Claude sessions in one place</Text>
-          </Text>
-          <Text dimColor>{data ? `updated ${data.at}` : 'looking for sessions…'}</Text>
+        {/* the orchestrator: this session, pinned on top */}
+        <Box flexDirection="column" borderStyle="double" borderColor="claude" paddingX={1}>
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text>
+              <Text bold color="claude">Orchestrator</Text>
+              <Text dimColor>  pinned · this session</Text>
+            </Text>
+            <Text dimColor>{data ? `updated ${data.at}` : 'looking for sessions…'}</Text>
+          </Box>
+          <Text>{data ? cut(summary, inner - 4) : 'Starting up…'}</Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1} marginTop={1}>
+            <Button key="toggle-merge" onPress={() => toggle($, { autoMerge: !s.autoMerge })}>
+              <Text color={s.autoMerge ? 'success' : 'inactive'}>{s.autoMerge ? '● ' : '○ '}</Text>
+              {s.autoMerge ? 'Merging PRs when checks pass' : 'Not merging PRs'}
+            </Button>
+            <Button key="toggle-allow" onPress={() => toggle($, { autopilot: !s.autopilot })}>
+              <Text color={s.autopilot ? 'success' : 'inactive'}>{s.autopilot ? '● ' : '○ '}</Text>
+              {s.autopilot ? 'Allowing safe prompts' : 'Asking about every prompt'}
+            </Button>
+            <Button key="refresh" dimColor onPress={() => tick($, true)}>Refresh</Button>
+          </Box>
+          <Text dimColor>Click a setting to flip it, or just tell me below: "stop merging PRs", "ask me before anything".</Text>
         </Box>
 
         {data?.error && (
@@ -318,15 +425,6 @@ export const register: Register = on => {
             <Text color="error">Couldn't read your sessions: {cut(data.error, inner - 30)}</Text>
           </Box>
         )}
-
-        <Box flexDirection="row" gap={1}>
-          {tiles.map(t => (
-            <Box key={`tile-${t.label}`} borderStyle="round" borderDimColor flexDirection="column" alignItems="center" width={tileW}>
-              <Text bold color={t.color}>{String(t.n)}</Text>
-              <Text dimColor>{t.label}</Text>
-            </Box>
-          ))}
-        </Box>
 
         {waiting.length > 0 && (
           <Box flexDirection="column" borderStyle="double" borderColor="permission" paddingX={1}>
@@ -351,7 +449,10 @@ export const register: Register = on => {
                     onPress={() => act($, ['deny', p.surface], `You said no to: ${cut(p.what ?? '', 50)} (${cut(sessionName(p), 24)})`)}>
                     Don't allow
                   </Button>
-                  <Text dimColor>or tell Claude here what to do</Text>
+                  <Button key={`goto-${p.surface}`} dimColor
+                    onPress={() => act($, ['show', p.surface], `Opened ${cut(sessionName(p), 30)}`)}>
+                    Go to session
+                  </Button>
                 </Box>
               </Box>
             ))}
@@ -359,7 +460,10 @@ export const register: Register = on => {
         )}
 
         <Box flexDirection="column">
-          <Text bold>Sessions</Text>
+          <Text>
+            <Text bold>Sessions</Text>
+            <Text dimColor>  click one to jump to it</Text>
+          </Text>
           {cards.length === 0 && (
             <Text dimColor>{data ? 'No other sessions open in cmux yet.' : 'Looking…'}</Text>
           )}
@@ -368,12 +472,16 @@ export const register: Register = on => {
               const look = SESSION_LOOK[p.state]
               const name = sessionName(p)
               const proj = project(p)
+              const w = cardW - 4
               return (
                 <Box key={`s-${p.surface}`} borderStyle="round" borderColor={p.state === 'prompt' ? 'permission' : undefined}
-                  borderDimColor={p.state !== 'prompt'} flexDirection="column" paddingX={1} width={cardW}>
-                  <Text color={look.color}>{look.dot} {look.label}</Text>
-                  <Text bold>{cut(name, cardW - 4)}</Text>
-                  <Text dimColor>{proj && proj !== name ? cut(proj, cardW - 4) : ' '}</Text>
+                  borderDimColor={p.state !== 'prompt'} paddingX={1} width={cardW}>
+                  <Button key={`card-${p.surface}`} plain
+                    onPress={() => act($, ['show', p.surface], `Opened ${cut(name, 30)}`)}>
+                    <Text color={look.color}>{block([`${look.dot} ${look.label}`], w)}{'\n'}</Text>
+                    <Text bold>{block([name], w)}{'\n'}</Text>
+                    <Text dimColor>{block([proj && proj !== name ? proj : ''], w)}</Text>
+                  </Button>
                 </Box>
               )
             })}
@@ -381,46 +489,50 @@ export const register: Register = on => {
         </Box>
 
         <Box flexDirection="column">
-          <Text bold>Pull requests your sessions opened</Text>
+          <Text>
+            <Text bold>Pull requests your sessions opened</Text>
+            <Text dimColor>  click a step to filter, a PR to open it</Text>
+          </Text>
           <Box flexDirection="row" alignItems="center">
-            {steps.map((step, i) => (
-              <Box key={`flow-${step.st}`} flexDirection="row" alignItems="center">
-                {stepBox(step)}
-                {i < steps.length - 1 && <Text dimColor> ──▶ </Text>}
-              </Box>
-            ))}
-            {count('stuck') > 0 && (
-              <Box flexDirection="row" alignItems="center">
-                <Text dimColor>   </Text>
-                {stepBox({ st: 'stuck', label: 'Needs a fix' })}
-              </Box>
-            )}
+            {steps.map((step, i) => {
+              const look = STAGE_LOOK[step.st]
+              const n = count(step.st)
+              const isOn = f.prs === step.st
+              const gap = step.st === 'stuck' ? '   ' : i > 0 ? ' ──▶ ' : ''
+              return (
+                <Box key={`flow-${step.st}`} flexDirection="row" alignItems="center">
+                  {gap && <Text dimColor>{gap}</Text>}
+                  <Box borderStyle={isOn ? 'double' : 'round'} borderColor={n || isOn ? look.color : undefined}
+                    borderDimColor={!n && !isOn} width={stepW}>
+                    <Button key={`step-${step.st}`} plain
+                      onPress={() => update($, filter, old => ({ prs: old.prs === step.st ? null : step.st }))}>
+                      <Text bold color={n ? look.color : 'inactive'}>{block([String(n)], stepW - 2, true)}{'\n'}</Text>
+                      <Text dimColor={!n}>{block([step.label], stepW - 2, true)}</Text>
+                    </Button>
+                  </Box>
+                </Box>
+              )
+            })}
           </Box>
+          {f.prs && (
+            <Box flexDirection="row" gap={1}>
+              <Text dimColor>Showing only "{STAGE_LOOK[f.prs as Stage]?.label ?? f.prs}".</Text>
+              <Button key="clear-filter" dimColor onPress={() => update($, filter, () => ({ prs: null }))}>Show all</Button>
+            </Box>
+          )}
           {prs.length === 0 && <Text dimColor>None yet. When a session opens a PR, it shows up here.</Text>}
           {shownPrs.map(pr => {
             const look = STAGE_LOOK[stageOf(pr)]
             const repo = pr.repo.split('/').pop() ?? pr.repo
             return (
-              <Text key={`pr-${pr.repo}-${pr.number}`}>
+              <Button key={`pr-${pr.repo}-${pr.number}`} plain onPress={() => openUrl($, pr.url ?? `https://github.com/${pr.repo}/pull/${pr.number}`)}>
                 <Text color={look.color}>{look.glyph} {look.label.padEnd(15)}</Text>
-                {cut(pr.title, Math.max(10, inner - 40))}
-                <Text dimColor>  {repo} #{pr.number}</Text>
-              </Text>
+                <Text>{cut(pr.title, Math.max(10, inner - 40))}</Text>
+                <Text dimColor>{`  ${repo} #${pr.number}`.padEnd(Math.max(0, inner - 17 - Math.min(pr.title.length, Math.max(10, inner - 40))))}</Text>
+              </Button>
             )
           })}
-          {prs.length > shownPrs.length && <Text dimColor>and {prs.length - shownPrs.length} more</Text>}
-        </Box>
-
-        <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
-          <Text>
-            <Text color={s.autoMerge ? 'success' : 'inactive'}>{s.autoMerge ? '● ' : '○ '}</Text>
-            {s.autoMerge ? 'Merges PRs when checks pass' : "Doesn't merge PRs"}
-          </Text>
-          <Text>
-            <Text color={s.autopilot ? 'success' : 'inactive'}>{s.autopilot ? '● ' : '○ '}</Text>
-            {s.autopilot ? 'Allows safe prompts for you' : 'Asks you about every prompt'}
-          </Text>
-          <Text dimColor>change these: /{COMMAND} settings</Text>
+          {listed.length > shownPrs.length && <Text dimColor>and {listed.length - shownPrs.length} more</Text>}
         </Box>
 
         {items.length > 0 && (

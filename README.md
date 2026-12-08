@@ -1,18 +1,24 @@
 # claude-conductor
 
-Run all your Claude Code sessions from one master session.
+Run all your Claude Code sessions from one session: the orchestrator.
 
-`conductor` is a small CLI, plus a Claude Code skill, that lets one Claude session:
+![The Conductor dashboard: the pinned orchestrator, a prompt waiting for your OK, session cards, and the pull request flow](docs/dashboard.png)
 
-- **See** every other session: working, idle, waiting on a permission prompt, or a plain shell
-- **Approve or deny** their permission prompts using a safety policy. Safe commands go through automatically. Risky ones come to you.
-- **Message** them: types an instruction into a session and submits it
-- **Watch** them all, telling you when one finishes or gets stuck
-- **Revive** closed sessions: gives a session you closed a new task (`claude -p --resume`) or reopens it in a new pane
-- **Merge** the PRs your sessions ship once their checks pass, and send failing ones back to the session that opened them
-- **Dashboard**: a live board inside Claude Code that runs all of this every few seconds. Open it with `/conductor-dashboard`.
+Type `/conductor-dashboard` in any Claude Code session and that session becomes the **orchestrator**. It watches every other session you have open, approves the safe prompts, brings the risky ones to you, and merges the pull requests your sessions open once their checks pass. You talk to it like any other session: "stop merging PRs", "ask me before anything", "what is the web session doing?".
 
-It works through [cmux](https://cmux.dev). It reads each pane's screen and sends keys to it, so it works with sessions that are already running without any changes to them.
+## What it does
+
+| | |
+|---|---|
+| **Sees every session** | Each one is a card: *Working*, *Done, waiting*, *Needs your OK* or *Plain terminal*. Click a card to jump to that session. |
+| **Handles permission prompts** | Safe commands (tests, reads, builds) are allowed for you. Anything risky (pushes, deletes, deploys, installs) waits for you with **Allow** / **Don't allow** buttons and a desktop notification. |
+| **Merges pull requests** | PRs your sessions open move through **Checking → Ready → Merged**. Ready ones merge on their own. Failing ones go back to the session that opened them with a note to fix it. Click a step to filter, or a PR to open it on GitHub. |
+| **Takes orders** | Click a setting to flip it, or just tell the orchestrator. It has a tool for changing its own settings. |
+| **Revives closed sessions** | Ask it to give a closed session a new task, or reopen it in a new pane. |
+
+## The CLI underneath
+
+The dashboard runs on `conductor`, a small CLI you (or Claude) can also use directly. It works through [cmux](https://cmux.dev). It reads each pane's screen and sends keys to it, so it works with sessions that are already running without any changes to them.
 
 ```
 $ conductor ls
@@ -30,40 +36,33 @@ Approved on 2 surface:19: Create file hello.txt
 
 ## The dashboard
 
-Type `/conductor-dashboard` (or ask Claude to "open conductor"). Do it first thing in a session and it sits right under the Claude Code header, full width:
+Type `/conductor-dashboard`, or ask Claude to "open conductor". Do it first thing in a session and the dashboard sits right under the Claude Code header, across the full width of the window.
 
-```
-╭ Conductor  all your Claude sessions in one place ─────────────────── updated 12:10:04 ╮
-│ ╭──────────╮ ╭──────────╮ ╭──────────╮ ╭────────────╮                                │
-│ │    4     │ │    1     │ │    1     │ │     6      │                                │
-│ │ sessions │ │ working  │ │ need you │ │ PRs merged │                                │
-│ ╰──────────╯ ╰──────────╯ ╰──────────╯ ╰────────────╯                                │
-│ ╔ 1 session is waiting for your OK ═══════════════════════════════════════════════╗  │
-│ ║ api: auth refactor wants to                                                     ║  │
-│ ║ ┌ git push origin feature/login ┐   [ Allow ] [ Don't allow ]                   ║  │
-│ ╚═════════════════════════════════════════════════════════════════════════════════╝  │
-│ Sessions                                                                             │
-│ ╭ ● Working ──────────╮ ╭ ○ Done, waiting ────╮ ╭ ● Needs your OK ────╮              │
-│ │ web: landing page   │ │ docs: changelog     │ │ api: auth refactor  │              │
-│ ╰─────────────────────╯ ╰─────────────────────╯ ╰─────────────────────╯              │
-│ Pull requests your sessions opened                                                   │
-│ ╭ 1 Checking ╮ ──▶ ╭ 1 Ready ╮ ──▶ ╭ 6 Merged ╮                                       │
-│ ✓ Merged          Order hardening                         app #41                    │
-│ ● Merges PRs when checks pass   ● Allows safe prompts for you                        │
-│ change these: /conductor-dashboard settings                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────╯
-```
+- **Orchestrator** (pinned at the top): what it is watching, and its two settings. Click **Merging PRs when checks pass** or **Allowing safe prompts** to turn one off or back on, or tell it in words.
+- **Waiting for your OK**: shows only when a session hits a prompt the policy won't approve. **Allow**, **Don't allow**, or **Go to session**.
+- **Sessions**: one card per session. Click to jump there.
+- **Pull requests**: the Checking → Ready → Merged flow, then the PRs themselves.
+- **Recently**: the last few things it did.
 
-While it's on it:
+It refreshes every 4 seconds. Only one session should have it open at a time.
 
-- runs `conductor tick` every 4 seconds
-- **allows** prompts the policy calls safe (if you said yes to that)
-- shows the prompts that **need you**, with Allow / Don't allow buttons, and sends a desktop notification
-- **merges** the PRs your live sessions shipped once they're ready (if you said yes to that), and asks the session that opened a failing PR to fix it
+### Mouse and keyboard
 
-`/conductor-dashboard settings` asks two yes/no questions: merge PRs automatically once checks pass, and allow safe prompts for you. `/conductor-dashboard stop` turns it off.
+Every box and button on the dashboard takes a click. For the keyboard there is also a slim bar above the prompt with the same controls:
 
-Only one session should have the dashboard open at a time.
+![The Conductor bar above the prompt, with the auto-allow toggle focused](docs/keyboard-bar.png)
+
+Press `ctrl+x tab` to focus it, then `Tab` or the arrow keys to move between buttons and `Enter` to press one. `Esc` goes back to the prompt.
+
+### Changing what it does
+
+Any of these work:
+
+- Tell the orchestrator: "stop auto-merging PRs", "turn auto-merge back on", "ask me about every prompt".
+- Click the setting on the dashboard or the bar.
+- `/conductor-dashboard settings` asks two yes/no questions.
+
+`/conductor-dashboard stop` turns it off. Your choices are remembered across sessions.
 
 ## Install
 
@@ -93,6 +92,7 @@ Answer `y` to add the marketplace, then pick a scope. From a shell: `claude plug
 | `conductor peek <t>` | Print a pane's screen |
 | `conductor check <t>` | What the policy would decide for its prompt, without touching it |
 | `conductor approve <t> [--always]` | Yes (or "yes, don't ask again") |
+| `conductor show <t>` | Switch cmux to that session |
 | `conductor deny <t> [--reason "…"]` | No, optionally telling it what to do instead |
 | `conductor send <t> "…"` | Type an instruction and submit it |
 | `conductor watch [--auto] [--once]` | Watch all panes; `--auto` approves safe prompts; `--once` exits 3 if anything needs you |

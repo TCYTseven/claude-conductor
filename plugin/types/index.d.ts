@@ -31,6 +31,8 @@ export type Snapshot = {
 
 export type FeedItem = { at: string; kind: string; text: string }
 
+export type Filter = { prs: string | null }
+
 export type Prefs = { autopilot: boolean; autoMerge: boolean; isRunning: boolean }
 
 declare module 'claude-code' {
@@ -40,6 +42,7 @@ declare module 'claude-code' {
       feed: Shaped<FeedItem[]>
       prefs: Shaped<Prefs>
       row: Shaped<string | null>
+      filter: Shaped<Filter>
     }
   }
 }
