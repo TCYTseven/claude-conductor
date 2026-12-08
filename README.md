@@ -10,7 +10,7 @@ Run all your Claude Code sessions from one master session.
 - **Watch** them all, telling you when one finishes or gets stuck
 - **Revive** closed sessions: gives a session you closed a new task (`claude -p --resume`) or reopens it in a new pane
 - **Merge** the PRs your sessions ship once their checks pass, and send failing ones back to the session that opened them
-- **Dashboard**: a live pane inside Claude Code that runs all of this every few seconds. Say "open conductor".
+- **Dashboard**: a live board inside Claude Code that runs all of this every few seconds. Open it with `/conductor-dashboard`.
 
 It works through [cmux](https://cmux.dev). It reads each pane's screen and sends keys to it, so it works with sessions that are already running without any changes to them.
 
@@ -30,38 +30,38 @@ Approved on 2 surface:19: Create file hello.txt
 
 ## The dashboard
 
+Type `/conductor-dashboard` (or ask Claude to "open conductor"). Do it first thing in a session and it sits right under the Claude Code header, full width:
+
 ```
- Conductor                                              updated 11:52:04
- ● autopilot  ● auto-merge  refresh
-╭──────────────────────────────────────────────────────────────────────╮
-│ Needs you · 1                                                        │
-│ api: auth refactor · bash                                            │
-│   git push origin feature/login                                      │
-│ [ Approve ] [ Deny ]  matches deny pattern \bgit\s+push\b             │
-╰──────────────────────────────────────────────────────────────────────╯
- Sessions
- ◆ prompt api: auth refactor                     f3f8a1ad
- ◐ busy   web: landing page                      e2c8e550
- ○ idle   docs: changelog                        7db7385d
-
- Pull requests from these sessions                     checked 11:51:40
- ↑ app#42  Add login rate limiting               ready
- … web#18  Hero copy pass                        checks running
- ✗ api#7   Token refresh                         failing checks: test · asked the session to fix it
- ✓ app#41  Order hardening                       merged
-
- Activity
- 11:50 Approved edit in web: landing page: Create file hero.tsx
- 11:51 Merged me/app#41 Order hardening
- a autopilot · m auto-merge · r refresh · y/n answer the top prompt
+╭ Conductor  all your Claude sessions in one place ─────────────────── updated 12:10:04 ╮
+│ ╭──────────╮ ╭──────────╮ ╭──────────╮ ╭────────────╮                                │
+│ │    4     │ │    1     │ │    1     │ │     6      │                                │
+│ │ sessions │ │ working  │ │ need you │ │ PRs merged │                                │
+│ ╰──────────╯ ╰──────────╯ ╰──────────╯ ╰────────────╯                                │
+│ ╔ 1 session is waiting for your OK ═══════════════════════════════════════════════╗  │
+│ ║ api: auth refactor wants to                                                     ║  │
+│ ║ ┌ git push origin feature/login ┐   [ Allow ] [ Don't allow ]                   ║  │
+│ ╚═════════════════════════════════════════════════════════════════════════════════╝  │
+│ Sessions                                                                             │
+│ ╭ ● Working ──────────╮ ╭ ○ Done, waiting ────╮ ╭ ● Needs your OK ────╮              │
+│ │ web: landing page   │ │ docs: changelog     │ │ api: auth refactor  │              │
+│ ╰─────────────────────╯ ╰─────────────────────╯ ╰─────────────────────╯              │
+│ Pull requests your sessions opened                                                   │
+│ ╭ 1 Checking ╮ ──▶ ╭ 1 Ready ╮ ──▶ ╭ 6 Merged ╮                                       │
+│ ✓ Merged          Order hardening                         app #41                    │
+│ ● Merges PRs when checks pass   ● Allows safe prompts for you                        │
+│ change these: /conductor-dashboard settings                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-Open it by asking Claude to "open conductor", or with `/conduct`. While it's open it:
+While it's on it:
 
 - runs `conductor tick` every 4 seconds
-- **approves** prompts the policy calls safe (when autopilot is on)
-- lists the prompts that **need you**, with Approve/Deny buttons (`y`/`n` for the top one), and sends a desktop notification
-- **merges** the PRs your live sessions shipped once they're ready (when auto-merge is on), and asks the session that opened a failing PR to fix it
+- **allows** prompts the policy calls safe (if you said yes to that)
+- shows the prompts that **need you**, with Allow / Don't allow buttons, and sends a desktop notification
+- **merges** the PRs your live sessions shipped once they're ready (if you said yes to that), and asks the session that opened a failing PR to fix it
+
+`/conductor-dashboard settings` asks two yes/no questions: merge PRs automatically once checks pass, and allow safe prompts for you. `/conductor-dashboard stop` turns it off.
 
 Only one session should have the dashboard open at a time.
 
@@ -75,7 +75,7 @@ cd claude-conductor
 ./install.sh
 ```
 
-This links `conductor` into `~/.local/bin` and the skill into `~/.claude/skills/conductor`. In any Claude Code session, ask "check on my other sessions" or run `/conductor`.
+This links `conductor` into `~/.local/bin` and the skill into `~/.claude/skills/cmux-conductor`. In any Claude Code session, ask "check on my other sessions". The skill has no slash command of its own, so it won't clash with other plugins; the only command is `/conductor-dashboard`.
 
 Then install the dashboard plugin. At the prompt of a Claude Code terminal session:
 

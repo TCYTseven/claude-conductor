@@ -39,6 +39,7 @@ declare module 'claude-code' {
       snap: Shaped<Snapshot | null>
       feed: Shaped<FeedItem[]>
       prefs: Shaped<Prefs>
+      row: Shaped<string | null>
     }
   }
 }
