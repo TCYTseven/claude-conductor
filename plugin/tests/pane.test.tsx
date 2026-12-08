@@ -48,10 +48,13 @@ test('the dashboard shows what needs you, the sessions and the PRs in plain word
     expect(await ui.find({ key: 'approve-surface:9' })).toBeDefined()
     expect(await ui.find({ key: 'deny-surface:9' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /web: landing page/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^hackILL$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /hackILL/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Working/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Add login/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /conductor-dashboard settings/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Orchestrator$/ })).toBeDefined()
+    expect(await ui.find({ key: 'toggle-merge' })).toBeDefined()
+    expect(await ui.find({ key: 'card-surface:7' })).toBeDefined()
+    expect(await ui.find({ key: 'step-checking' })).toBeDefined()
     await ui.unmount()
   }
 })
@@ -73,5 +76,18 @@ test('pressing Allow runs conductor approve on that session', async ($, on) => {
   const ui = await $.ui.mount({ ...PLACED, surface: 'terminal' })
   await ui.press({ key: 'approve-surface:9' })
   expect(ran.some(a => a[0] === 'conductor' && a[1] === 'approve' && a[2] === 'surface:9')).toBe(true)
+  await ui.unmount()
+})
+
+test('clicking a session card jumps to it', async ($, on) => {
+  seed(on, true)
+  const ran: string[][] = []
+  on('process.run', (_: unknown, e: any) => {
+    ran.push([...(e.argv ?? e)])
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as any
+  })
+  const ui = await $.ui.mount({ ...PLACED, surface: 'terminal' })
+  await ui.press({ key: 'card-surface:7' })
+  expect(ran.some(a => a[0] === 'conductor' && a[1] === 'show' && a[2] === 'surface:7')).toBe(true)
   await ui.unmount()
 })

@@ -509,6 +509,14 @@ def cmd_approve(args):
     return EXIT_OK
 
 
+def cmd_show(args):
+    p = resolve(args.target, list_panes(include_self=True))
+    cmux("select-workspace", "--workspace", p["workspace"])
+    cmux("focus-panel", "--panel", p["surface"], "--workspace", p["workspace"], check=False)
+    print("Showing %s" % (p["title"] or p["surface"]))
+    return EXIT_OK
+
+
 def cmd_deny(args):
     p = describe(resolve(args.target))
     require_prompt(p)
@@ -1029,6 +1037,10 @@ def main(argv=None):
     s.add_argument("target")
     s.add_argument("--always", action="store_true", help="pick \"yes, and don't ask again\"")
     s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("show", help="switch cmux to a pane's workspace")
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_show)
 
     s = sub.add_parser("deny", help="say no to a pane's permission prompt")
     s.add_argument("target")
