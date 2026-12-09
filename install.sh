@@ -21,4 +21,7 @@ fi
 echo "Installed: $bin_dir/conductor -> $here/bin/conductor"
 echo "Installed skill: $skill_dir"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "Add $bin_dir to your PATH to run 'conductor'." ;; esac
-command -v cmux >/dev/null || echo "Note: cmux not found. Pane control needs cmux (https://cmux.dev)."
+if [ "$(uname)" != "Darwin" ] && ! command -v cmux >/dev/null && ! command -v tmux >/dev/null; then
+  echo "Note: neither cmux nor tmux found. Conductor will run watch-only (it sees your sessions and merges"
+  echo "their PRs, but can't answer prompts or message them). Run sessions in tmux or cmux for full control."
+fi

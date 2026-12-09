@@ -26,6 +26,10 @@ export type Snapshot = {
   panes: Pane[]
   prs: PullRequest[]
   pr_scan_at: string | null
+  // How conductor reaches the sessions, e.g. "tmux,terminal", or "none"
+  backend?: string
+  // false when some session runs in a terminal conductor can only watch
+  can_type?: boolean
   error?: string
 }
 

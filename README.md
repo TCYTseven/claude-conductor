@@ -28,7 +28,23 @@ Then, inside Claude Code:
 /plugin install conductor --marketplace TCYTseven/claude-conductor
 ```
 
-You need macOS or Linux, Python 3.9+, and [cmux](https://cmux.dev).
+You need macOS or Linux and Python 3.9+.
+
+### Where your sessions run
+
+Conductor works with whatever you run Claude Code in, and sessions can be spread across several at once:
+
+| You run sessions in | What conductor can do |
+|---|---|
+| [cmux](https://cmux.dev) | Everything |
+| tmux | Everything |
+| iTerm2 (macOS) | Everything |
+| Terminal.app (macOS) | Everything except picking "don't ask again" on a prompt |
+| Anything else (VS Code, Ghostty, Warp, …) | Watch-only: see the session and what it's doing, merge its PRs, revive it later |
+
+On macOS, the first time conductor talks to iTerm2 or Terminal.app, macOS asks whether your terminal may control it. Say OK (or turn it on later in System Settings > Privacy & Security > Automation).
+
+To limit conductor to some of these, set `CONDUCTOR_BACKEND` to a comma list of `cmux`, `tmux`, `iterm`, `terminal`, `mac` (both Mac apps) or `none`.
 
 ## What it does
 
