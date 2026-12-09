@@ -1,14 +1,16 @@
 ---
 name: cmux-conductor
 user-invocable: false
-description: Run your other Claude Code sessions from this one. Lists every cmux pane and what it is doing, approves or denies their permission prompts by a safety policy, types new instructions into them, watches for finished work, and resumes closed sessions with a new task. Use when the user wants a master or orchestrator session, asks to check on, approve, answer, message or unblock their other sessions, or to restart a session they closed.
+description: Run your other Claude Code sessions from this one. Lists every session (in cmux, tmux or plain terminals) and what it is doing, approves or denies their permission prompts by a safety policy, types new instructions into them, watches for finished work, and resumes closed sessions with a new task. Use when the user wants a master or orchestrator session, asks to check on, approve, answer, message or unblock their other sessions, or to restart a session they closed.
 ---
 
 # Conductor
 
-You are the master session. The `conductor` CLI lets you see and drive the user's other Claude Code sessions running in cmux, and revive closed ones. It reads pane screens and sends keys, so you act on their terminals directly.
+You are the master session. The `conductor` CLI lets you see and drive the user's other Claude Code sessions, and revive closed ones. In cmux or tmux it reads pane screens and sends keys, so you act on their terminals directly.
 
-Check it is installed: `conductor --version`. If not, tell the user to run `./install.sh` from the claude-conductor repo. It needs cmux; outside cmux only `sessions` and `revive` (without `--open`) work.
+Check it is installed: `conductor --version`. If not, tell the user to run `./install.sh` from the claude-conductor repo.
+
+It picks a backend on its own: cmux, then tmux, then `none` (override with `CONDUCTOR_BACKEND`). `conductor tick` reports it as `backend`. With `none` (sessions in plain terminal tabs) it is watch-only: `ls`, `peek` (shows the end of the transcript), `sessions`, `revive` and `prs`/`merge` work, and states come from transcripts, so a session waiting on a permission prompt shows as `busy` with a note. `approve`, `deny`, `send`, `check` and nudges need cmux or tmux; tell the user that if they ask for one, and suggest running sessions in tmux or cmux. Don't present the missing multiplexer as a problem otherwise.
 
 ## The dashboard
 
@@ -22,7 +24,7 @@ When the user says "open conductor", "open the dashboard" or wants to watch all 
 | Read a pane's screen | `conductor peek <target> [--lines 80]` |
 | What would the policy decide | `conductor check <target>` |
 | Approve a prompt | `conductor approve <target>` (`--always` picks option 2: "don't ask again" or "accept edits") |
-| Jump to a session in cmux | `conductor show <target>` |
+| Jump to a session's pane (cmux or tmux) | `conductor show <target>` |
 | Deny a prompt | `conductor deny <target> --reason "do X instead"` |
 | Give a session an instruction | `conductor send <target> "text"` |
 | Scan everything once | `conductor watch --once` (exit 3 = something needs the user) |
@@ -35,7 +37,7 @@ When the user says "open conductor", "open the dashboard" or wants to watch all 
 | Idle sessions sitting on uncommitted work | `conductor commits` (`--nudge` asks them to commit to a branch and open a PR) |
 | What conductor has done | `conductor log` |
 
-`<target>` is the number from `conductor ls`, a `surface:N` ref, a session id prefix, or a unique piece of the pane title or folder.
+`<target>` is the number from `conductor ls`, its ref (`surface:N` in cmux, `%N` in tmux, `pid:N` without either), a session id prefix, or a unique piece of the pane title or folder.
 
 States: `prompt` (waiting on a permission prompt), `busy` (working), `idle` (waiting for a message), `shell` (plain terminal, Claude isn't running), `unknown`.
 

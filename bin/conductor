@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """conductor: run several Claude Code sessions from one master session.
 
-It works through cmux (https://cmux.dev): it reads each pane's screen, works out
-what that session is doing, answers its permission prompts by policy, types new
-instructions into it, and resumes sessions that are no longer open.
+It works through cmux (https://cmux.dev) or tmux when either is there: it reads
+each pane's screen, works out what that session is doing, answers its permission
+prompts by policy, types new instructions into it, and resumes sessions that are
+no longer open. With neither, it finds sessions through Claude Code's own records
+and reads their transcripts: it can watch them, merge their PRs and revive closed
+ones, but can't type into them.
 
 Standard library only. Python 3.9+.
 """
@@ -15,12 +18,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 STATE_DIR = Path(os.environ.get("CONDUCTOR_STATE_DIR", Path.home() / ".local/state/conductor"))
 POLICY_PATH = Path(os.environ.get("CONDUCTOR_POLICY", Path.home() / ".config/conductor/policy.json"))
@@ -378,38 +382,6 @@ def live_claude_sessions():
     return by_ws
 
 
-def list_panes(include_self=False):
-    tree = cmux("tree", "--all", json_out=True)
-    caller = (tree.get("caller") or {}).get("surface_ref")
-    sessions = live_claude_sessions()
-    panes = []
-    for win in tree.get("windows", []):
-        for ws in win.get("workspaces", []):
-            for pane in ws.get("panes", []):
-                for s in pane.get("surfaces", []):
-                    if s.get("type") != "terminal":
-                        continue
-                    if s.get("ref") == caller and not include_self:
-                        continue
-                    rec = sessions.get(ws.get("id"), {})
-                    panes.append({
-                        "n": len(panes) + 1,
-                        "surface": s.get("ref"),
-                        "workspace": ws.get("ref"),
-                        "workspace_id": ws.get("id"),
-                        "title": s.get("title") or ws.get("title") or "",
-                        "workspace_title": ws.get("title") or "",
-                        "session_id": rec.get("session_id"),
-                        "cwd": rec.get("cwd"),
-                        "self": s.get("ref") == caller,
-                    })
-    return panes
-
-
-def read_pane(surface, lines=60):
-    return cmux("read-screen", "--surface", surface, "--lines", str(lines))
-
-
 def resolve(target, panes=None):
     panes = panes if panes is not None else list_panes()
     t = str(target).strip()
@@ -473,14 +445,446 @@ def find_session(session_id):
 
 
 # --------------------------------------------------------------------------
-# Commands
+# Backends: how conductor reaches the other sessions' terminals
 # --------------------------------------------------------------------------
+#
+# cmux   full control through cmux (https://cmux.dev)
+# tmux   full control through tmux panes
+# none   no multiplexer: sessions are found through Claude Code's own records and their
+#        state is read from transcripts. Watching, PRs and revive work; anything that
+#        types into a terminal (approve, deny, send, nudges) needs cmux or tmux.
+#
+# Picked in that order, or forced with CONDUCTOR_BACKEND=cmux|tmux|none.
+
+BACKENDS = ("cmux", "tmux", "none")
+CLAUDE_HOME = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+_backend = None
+
+
+def _quiet(argv, timeout=5):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def backend():
+    global _backend
+    if _backend:
+        return _backend
+    forced = os.environ.get("CONDUCTOR_BACKEND", "").strip().lower()
+    if forced:
+        if forced not in BACKENDS:
+            die("CONDUCTOR_BACKEND must be one of %s, not %r" % (", ".join(BACKENDS), forced), EXIT_USAGE)
+        _backend = forced
+    elif shutil.which("cmux") and _quiet(["cmux", "--json", "tree", "--all"]):
+        _backend = "cmux"
+    elif shutil.which("tmux") and _quiet(["tmux", "list-panes", "-a"]):
+        _backend = "tmux"
+    else:
+        _backend = "none"
+    return _backend
+
+
+def can_type():
+    return backend() != "none"
+
+
+def need_terminal(what):
+    if not can_type():
+        die("%s needs cmux (https://cmux.dev) or tmux to reach the session's terminal. Without one, "
+            "conductor can list sessions, show what they're doing, merge their PRs and revive closed "
+            "ones." % what)
+
+
+def tmux(*args, check=True):
+    try:
+        p = subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        die("tmux is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        die("tmux timed out running: tmux " + " ".join(args))
+    if check and p.returncode != 0:
+        die("tmux %s failed: %s" % (" ".join(args), (p.stderr or p.stdout).strip()))
+    return p.stdout
+
+
+# Processes and Claude Code's per-process session records -------------------
+
+
+def processes():
+    """{pid: (ppid, args)} for every process."""
+    try:
+        out = subprocess.run(["ps", "ax", "-o", "pid=,ppid=,args="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return table
+
+
+def is_claude(args):
+    """True for an interactive Claude Code process (not `claude -p`, not the desktop app)."""
+    try:
+        words = shlex.split(args)
+    except ValueError:
+        words = args.split()
+    if not words:
+        return False
+    first = os.path.basename(words[0])
+    if first == "claude" or "/claude/versions/" in words[0]:
+        rest = words[1:]
+    elif first in ("node", "bun") and len(words) > 1 and (
+            os.path.basename(words[1]) == "claude" or "claude-code" in words[1]):
+        rest = words[2:]
+    else:
+        return False
+    return not any(w in ("-p", "--print") for w in rest)
+
+
+def session_record(pid):
+    """Claude Code's own record for a running process: sessionId, cwd, name, kind."""
+    try:
+        return json.loads((CLAUDE_HOME / "sessions" / ("%d.json" % int(pid))).read_text())
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def process_cwd(pid):
+    try:
+        return os.readlink("/proc/%d/cwd" % pid)
+    except OSError:
+        pass
+    code, out, _ = run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], timeout=5)
+    for line in out.splitlines():
+        if line.startswith("n"):
+            return line[1:]
+    return None
+
+
+def newest_transcript(cwd, skip=()):
+    """The most recently written transcript for a folder, for processes with no session record."""
+    d = CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", cwd or "")
+    if not cwd or not d.is_dir():
+        return None
+    files = sorted(d.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
+    return next((f.stem for f in files if f.stem not in skip), None)
+
+
+def claude_info(pid, taken):
+    rec = session_record(pid)
+    cwd = rec.get("cwd") or process_cwd(pid)
+    sid = rec.get("sessionId") or rec.get("session_id") or newest_transcript(cwd, taken)
+    if sid:
+        taken.add(sid)
+    return {"pid": pid, "session_id": sid, "cwd": cwd, "name": rec.get("name") or ""}
+
+
+def my_claude_pid(procs):
+    """The Claude Code process this conductor runs under (the orchestrator), if any."""
+    pid, seen = os.getppid(), set()
+    while pid and pid not in seen and pid in procs:
+        seen.add(pid)
+        if is_claude(procs[pid][1]):
+            return pid
+        pid = procs[pid][0]
+    return None
+
+
+def live_claudes(procs=None):
+    """Every running interactive Claude Code session: [{pid, session_id, cwd, name}]."""
+    procs = procs if procs is not None else processes()
+    pids = set()
+    sessions_dir = CLAUDE_HOME / "sessions"
+    if sessions_dir.is_dir():
+        for f in sessions_dir.glob("*.json"):
+            if f.stem.isdigit() and int(f.stem) in procs:
+                rec = session_record(int(f.stem))
+                if rec.get("kind", "interactive") == "interactive":
+                    pids.add(int(f.stem))
+    pids |= {pid for pid, (_, args) in procs.items() if is_claude(args)}
+    taken = set()
+    return [claude_info(pid, taken) for pid in sorted(pids, reverse=True)]
+
+
+# Listing ----------------------------------------------------------------------
+
+
+def list_panes(include_self=False):
+    b = backend()
+    if b == "cmux":
+        panes = _cmux_panes()
+    elif b == "tmux":
+        panes = _tmux_panes()
+    else:
+        panes = _bare_panes()
+    if not include_self:
+        panes = [p for p in panes if not p["self"]]
+    for i, p in enumerate(panes):
+        p["n"] = i + 1
+    return panes
+
+
+def _cmux_panes():
+    tree = cmux("tree", "--all", json_out=True)
+    caller = (tree.get("caller") or {}).get("surface_ref")
+    sessions = live_claude_sessions()
+    panes = []
+    for win in tree.get("windows", []):
+        for ws in win.get("workspaces", []):
+            for pane in ws.get("panes", []):
+                for s in pane.get("surfaces", []):
+                    if s.get("type") != "terminal":
+                        continue
+                    rec = sessions.get(ws.get("id"), {})
+                    panes.append({
+                        "surface": s.get("ref"),
+                        "workspace": ws.get("ref"),
+                        "workspace_id": ws.get("id"),
+                        "title": s.get("title") or ws.get("title") or "",
+                        "workspace_title": ws.get("title") or "",
+                        "session_id": rec.get("session_id"),
+                        "cwd": rec.get("cwd"),
+                        "self": s.get("ref") == caller,
+                    })
+    return panes
+
+
+def _tmux_panes():
+    fmt = "\t".join(["#{pane_id}", "#{session_name}:#{window_index}.#{pane_index}", "#{pane_pid}",
+                     "#{pane_current_path}", "#{pane_title}", "#{window_name}"])
+    out = tmux("list-panes", "-a", "-F", fmt)
+    procs = processes()
+    children = {}
+    for pid, (ppid, _) in procs.items():
+        children.setdefault(ppid, []).append(pid)
+    caller = os.environ.get("TMUX_PANE")
+    me = my_claude_pid(procs)
+    taken, panes = set(), []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        pane_id, where, pane_pid, path, title, window = parts[:6]
+        found, todo = None, [int(pane_pid)] if pane_pid.isdigit() else []
+        while todo and not found:
+            pid = todo.pop(0)
+            if pid in procs and is_claude(procs[pid][1]):
+                found = pid
+            todo.extend(children.get(pid, []))
+        info = claude_info(found, taken) if found else {}
+        panes.append({
+            "surface": pane_id,
+            "workspace": where,
+            "title": info.get("name") or title or window or where,
+            "workspace_title": window,
+            "session_id": info.get("session_id"),
+            "cwd": info.get("cwd") or path,
+            "pid": found,
+            "self": pane_id == caller or (found is not None and found == me),
+        })
+    return panes
+
+
+def _bare_panes():
+    procs = processes()
+    me = my_claude_pid(procs)
+    panes = []
+    for c in live_claudes(procs):
+        cwd = c.get("cwd") or ""
+        title = c.get("name") or (session_meta(transcript_path(c["session_id"]))["title"]
+                                  if transcript_path(c.get("session_id")) else "") or Path(cwd).name
+        panes.append({
+            "surface": "pid:%d" % c["pid"],
+            "workspace": "",
+            "title": title,
+            "workspace_title": Path(cwd).name if cwd else "",
+            "session_id": c.get("session_id"),
+            "cwd": cwd,
+            "pid": c["pid"],
+            "self": c["pid"] == me,
+        })
+    return panes
+
+
+def live_session_ids():
+    if backend() == "cmux":
+        return {r.get("session_id") for r in live_claude_sessions().values()}
+    return {c.get("session_id") for c in live_claudes()}
+
+
+# Reading and typing -------------------------------------------------------------
+
+
+def read_pane(surface, lines=60, history=False):
+    """The last `lines` lines of a pane. With tmux, only the visible screen unless history is
+    asked for: a dialog Claude has closed can linger in tmux's scrollback."""
+    b = backend()
+    if b == "cmux":
+        return cmux("read-screen", "--surface", surface, "--lines", str(lines))
+    if b == "tmux":
+        extra = ["-S", "-%d" % lines] if history else []
+        out = tmux("capture-pane", "-p", "-J", "-t", surface, *extra).splitlines()
+        while out and not out[-1].strip():
+            out.pop()
+        return "\n".join(out[-lines:]) + "\n"
+    return ""
+
+
+def press(surface, key):
+    """Answer a dialog. cmux refuses keys into an open dialog unless forced; we only
+    call this after parse_screen has confirmed the dialog is a permission prompt."""
+    need_terminal("Answering a prompt")
+    if backend() == "tmux":
+        tmux("send-keys", "-t", surface, {"escape": "Escape", "enter": "Enter"}.get(key, key))
+    elif key.isdigit():
+        cmux("send", "--force", "--surface", surface, key)
+    else:
+        cmux("send-key", "--force", "--surface", surface, key)
+
+
+def type_text(surface, text, check=True):
+    """Paste text into a session's input box and submit it."""
+    if backend() == "tmux":
+        tmux("set-buffer", "-b", "conductor", "--", text, check=check)
+        tmux("paste-buffer", "-p", "-d", "-b", "conductor", "-t", surface, check=check)
+        time.sleep(0.3)
+        tmux("send-keys", "-t", surface, "Enter", check=check)
+    elif backend() == "cmux":
+        cmux("paste", "--surface", surface, "--submit", text, check=check)
+    elif check:
+        need_terminal("Sending a message")
+
+
+def focus(p):
+    b = backend()
+    if b == "cmux":
+        cmux("select-workspace", "--workspace", p["workspace"])
+        cmux("focus-panel", "--panel", p["surface"], "--workspace", p["workspace"], check=False)
+    elif b == "tmux":
+        tmux("switch-client", "-t", p["surface"], check=False)
+        tmux("select-window", "-t", p["surface"], check=False)
+        tmux("select-pane", "-t", p["surface"], check=False)
+    else:
+        return False
+    return True
+
+
+def open_session(name, cwd, command):
+    """Start a command in a new terminal pane. False when there's no multiplexer."""
+    b = backend()
+    if b == "cmux":
+        cmux("new-workspace", "--name", name, "--cwd", cwd, "--command", command)
+    elif b == "tmux":
+        tmux("new-window", "-n", short(name, 30), "-c", cwd, command)
+    else:
+        return False
+    return True
+
+
+# Without a terminal: state and a readable tail from the transcript ---------------
+
+TRANSCRIPT_IDLE_SECONDS = 4
+TRANSCRIPT_WAITING_SECONDS = 20
+
+
+def _tail_entries(session_id, tail_bytes=262144):
+    path = transcript_path(session_id)
+    if not path:
+        return [], None
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            f.seek(max(0, size - tail_bytes))
+            data = f.read()
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return [], None
+    entries = []
+    for raw in data.splitlines():
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if e.get("type") in ("user", "assistant") and not e.get("isMeta") and not e.get("isSidechain"):
+            entries.append(e)
+    return entries, age
+
+
+def transcript_state(session_id):
+    """Best guess at what a session is doing from its transcript alone."""
+    entries, age = _tail_entries(session_id)
+    if not entries:
+        return {"state": "unknown"}
+    last = entries[-1]
+    blocks = [b for b in _blocks(last) if isinstance(b, dict)]
+    if last["type"] == "assistant":
+        if any(b.get("type") == "tool_use" for b in blocks):
+            if age is not None and age > TRANSCRIPT_WAITING_SECONDS:
+                return {"state": "busy", "note": "running a tool, or waiting on a permission prompt"}
+            return {"state": "busy"}
+        if age is not None and age > TRANSCRIPT_IDLE_SECONDS:
+            return {"state": "idle", "draft": False}
+        return {"state": "busy"}
+    texts = user_texts(last)
+    if any("[Request interrupted" in t for t in texts) or \
+            any("[Request interrupted" in str(b.get("text", "")) for b in blocks):
+        return {"state": "idle", "draft": False}
+    return {"state": "busy"}
+
+
+def transcript_tail(session_id, lines=40):
+    """The end of a session's conversation as plain text, for `peek` without a terminal."""
+    entries, _ = _tail_entries(session_id)
+    out = []
+    for e in entries:
+        c = (e.get("message") or {}).get("content")
+        if isinstance(c, str):
+            if c.strip() and not c.lstrip().startswith("<"):
+                out.append("> " + c.strip())
+            continue
+        for b in c if isinstance(c, list) else []:
+            if not isinstance(b, dict):
+                continue
+            t = b.get("type")
+            if t == "text" and b.get("text", "").strip():
+                text = b["text"].strip()
+                if e["type"] == "user":
+                    if not text.startswith("<"):
+                        out.append("> " + text)
+                else:
+                    out.append("⏺ " + text)
+            elif t == "tool_use":
+                inp = b.get("input") or {}
+                arg = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("url") or ""
+                out.append("⏺ %s(%s)" % (b.get("name", "tool"), short(arg, 100)))
+            elif t == "tool_result":
+                r = b.get("content")
+                if isinstance(r, list):
+                    r = " ".join(x.get("text", "") for x in r if isinstance(x, dict))
+                first = next((l for l in str(r or "").splitlines() if l.strip()), "")
+                if first:
+                    out.append("  ⎿ " + short(first, 100))
+    text = "\n".join(out).splitlines()
+    return "\n".join(text[-lines:]) + ("\n" if text else "")
 
 
 def describe(p):
-    info = parse_screen(read_pane(p["surface"]))
+    if backend() == "none":
+        info = transcript_state(p.get("session_id"))
+    else:
+        info = parse_screen(read_pane(p["surface"]))
     p.update(info)
     return p
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
 
 
 def cmd_ls(args):
@@ -489,12 +893,15 @@ def cmd_ls(args):
         print(json.dumps(panes, default=str, indent=2))
         return EXIT_OK
     if not panes:
-        print("No other terminal panes in cmux.")
+        print({"cmux": "No other terminal panes in cmux.", "tmux": "No other tmux panes.",
+               "none": "No other Claude Code sessions running."}[backend()])
     for p in panes:
         extra = ""
         if p["state"] == "prompt":
             extra = "  → %s: %s" % (p["kind"], short(" ".join(p.get("command_block") or [p.get("question", "")]), 60))
         sid = (" " + p["session_id"][:8]) if p.get("session_id") else ""
+        if p.get("note"):
+            extra = "  (%s)" % p["note"]
         print("%2d  %-7s %-20s %s%s%s" % (p["n"], p["state"], p["surface"], short(p["title"], 40), sid, extra))
     if args.closed:
         print()
@@ -504,7 +911,10 @@ def cmd_ls(args):
 
 def cmd_peek(args):
     p = resolve(args.target)
-    print(read_pane(p["surface"], args.lines), end="")
+    if backend() == "none":
+        print(transcript_tail(p.get("session_id"), args.lines), end="")
+    else:
+        print(read_pane(p["surface"], args.lines, history=True), end="")
     return EXIT_OK
 
 
@@ -514,21 +924,13 @@ def cmd_status(args):
     return EXIT_OK
 
 
-def press(surface, key):
-    """Answer a dialog. cmux refuses keys into an open dialog unless forced; we only
-    call this after parse_screen has confirmed the dialog is a permission prompt."""
-    if key.isdigit():
-        cmux("send", "--force", "--surface", surface, key)
-    else:
-        cmux("send-key", "--force", "--surface", surface, key)
-
-
 def require_prompt(p):
     if p.get("state") != "prompt":
         die("pane %d (%s) has no permission prompt open; it is %s" % (p["n"], p["surface"], p.get("state")))
 
 
 def cmd_approve(args):
+    need_terminal("Approving a prompt")
     p = describe(resolve(args.target))
     require_prompt(p)
     key = "1"
@@ -546,19 +948,24 @@ def cmd_approve(args):
 
 def cmd_show(args):
     p = resolve(args.target, list_panes(include_self=True))
-    cmux("select-workspace", "--workspace", p["workspace"])
-    cmux("focus-panel", "--panel", p["surface"], "--workspace", p["workspace"], check=False)
-    print("Showing %s" % (p["title"] or p["surface"]))
+    if focus(p):
+        print("Showing %s" % (p["title"] or p["surface"]))
+    else:
+        print("%s is running in %s (pid %s). Without cmux or tmux conductor can't switch to it for you."
+              % (p["title"] or p["surface"], (p.get("cwd") or "?").replace(str(Path.home()), "~"), p.get("pid")),
+              file=sys.stderr)
+        return EXIT_ERROR
     return EXIT_OK
 
 
 def cmd_deny(args):
+    need_terminal("Denying a prompt")
     p = describe(resolve(args.target))
     require_prompt(p)
     press(p["surface"], "escape")
     if args.reason:
         time.sleep(0.6)
-        cmux("paste", "--surface", p["surface"], "--submit", args.reason)
+        type_text(p["surface"], args.reason)
     audit("deny", p["surface"], short(" ".join(p.get("command_block") or [p["question"]]), 200) +
           (" | reason: " + args.reason if args.reason else ""))
     print("Denied on %d %s" % (p["n"], p["surface"]))
@@ -566,6 +973,7 @@ def cmd_deny(args):
 
 
 def cmd_send(args):
+    need_terminal("Sending a message")
     p = describe(resolve(args.target))
     text = args.text if args.text != "-" else sys.stdin.read()
     if p["state"] == "prompt" and not args.force:
@@ -573,7 +981,7 @@ def cmd_send(args):
             "Approve or deny first, or pass --force." % p["n"])
     if p["state"] == "shell" and not args.force:
         die("pane %d is a plain shell, not Claude; typing would run a shell command. Pass --force to do it anyway." % p["n"])
-    cmux("paste", "--surface", p["surface"], "--submit", text)
+    type_text(p["surface"], text)
     audit("send", p["surface"], short(text, 200))
     note = " (it's busy, so Claude will queue this)" if p["state"] == "busy" else ""
     print("Sent to %d %s%s" % (p["n"], p["surface"], note))
@@ -616,6 +1024,7 @@ def cmd_watch(args):
 
 def cmd_check(args):
     """Dry-run the policy on a pane's prompt without touching it."""
+    need_terminal("Reading a permission prompt")
     p = describe(resolve(args.target))
     require_prompt(p)
     decision, reason = classify(p, load_policy(), allow_edits=args.allow_edits)
@@ -624,7 +1033,7 @@ def cmd_check(args):
 
 
 def cmd_sessions(args):
-    live = {r.get("session_id") for r in live_claude_sessions().values()}
+    live = live_session_ids()
     rows = []
     for f in session_files():
         if f.stem in live:
@@ -653,10 +1062,12 @@ def cmd_revive(args):
         cmd = "claude --resume %s" % sid
         if args.task:
             cmd += " " + shlex.quote(args.task)
-        cmux("new-workspace", "--name", "revived: " + short(meta["title"] or sid[:8], 40),
-             "--cwd", cwd, "--command", cmd)
+        if not open_session("revived: " + short(meta["title"] or sid[:8], 40), cwd, cmd):
+            print("No cmux or tmux to open it in. Run this in a new terminal:\n  cd %s && %s"
+                  % (shlex.quote(cwd), cmd))
+            return EXIT_OK
         audit("revive-open", sid, args.task or "")
-        print("Reopened %s in a new cmux workspace." % sid[:8])
+        print("Reopened %s in a new %s %s." % (sid[:8], backend(), "workspace" if backend() == "cmux" else "window"))
         return EXIT_OK
     if not args.task:
         die("give a task, or pass --open to reopen it interactively", EXIT_USAGE)
@@ -974,12 +1385,12 @@ def scan_prs(panes, policy, do_merge=False, do_notify=False, events=None):
                 history[key] = {"final": True, "row": row, "at": time.time()}
         elif action == "fix" and do_notify:
             fp = "%s@%s" % (key, pr.get("headRefOid", ""))
-            if notified.get(fp) != reason and owner.get("state") == "idle" and \
+            if can_type() and notified.get(fp) != reason and owner.get("state") == "idle" and \
                     not owner.get("self") and not owner.get("draft"):
                 msg = ("Your PR %s (%s) can't merge yet: %s. Please fix it and push. Conductor merges it "
                        "automatically once checks pass and there are no conflicts.") % (
                     pr.get("url", key), pr.get("title", ""), reason)
-                cmux("paste", "--surface", owner["surface"], "--submit", msg, check=False)
+                type_text(owner["surface"], msg, check=False)
                 notified[fp] = reason
                 audit("notify", owner["surface"], "%s: %s" % (key, reason))
                 events.append({"kind": "notify", "text": "Asked %s to fix %s (%s)" % (
@@ -1131,10 +1542,10 @@ def scan_uncommitted(panes, events, do_nudge=True):
             row["action"] = "asked"
         else:
             row["action"] = "ask"
-            if do_nudge:
+            if do_nudge and can_type():
                 name = Path(root).name
                 msg = COMMIT_NUDGE.format(repo=name, n=len(paths), s="" if len(paths) == 1 else "s")
-                cmux("paste", "--surface", p["surface"], "--submit", msg, check=False)
+                type_text(p["surface"], msg, check=False)
                 nudged[sid] = fp
                 audit("commit-nudge", p["surface"], "%s: %d changes" % (root, len(paths)))
                 events.append({"kind": "commit", "text": "Asked %s to commit %d change%s in %s" % (
@@ -1221,6 +1632,8 @@ def cmd_tick(args):
         "prs": prs,
         "pr_scan_at": dt.datetime.fromtimestamp(last).strftime("%H:%M:%S") if last else None,
         "events": events,
+        "backend": backend(),
+        "can_type": can_type(),
         "policy": {"edits": policy.get("edits"), "auto_merge": policy.get("auto_merge"),
                    "auto_commit": commit_on,
                    "merge_method": policy.get("merge_method")},
@@ -1253,7 +1666,7 @@ def main(argv=None):
     s.add_argument("--always", action="store_true", help="pick \"yes, and don't ask again\"")
     s.set_defaults(fn=cmd_approve)
 
-    s = sub.add_parser("show", help="switch cmux to a pane's workspace")
+    s = sub.add_parser("show", help="switch cmux or tmux to a session's pane")
     s.add_argument("target")
     s.set_defaults(fn=cmd_show)
 
@@ -1288,7 +1701,7 @@ def main(argv=None):
     s = sub.add_parser("revive", help="give a closed session a task, or reopen it")
     s.add_argument("session", help="session id or its first few characters")
     s.add_argument("task", nargs="?")
-    s.add_argument("--open", action="store_true", help="reopen it in a new cmux workspace")
+    s.add_argument("--open", action="store_true", help="reopen it in a new cmux workspace or tmux window")
     s.add_argument("--wait", action="store_true", help="wait and print the result")
     s.add_argument("--cwd")
     s.add_argument("--permission-mode", choices=["default", "acceptEdits", "plan", "auto", "bypassPermissions"])

@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { FeedItem, Filter, Pane, PullRequest, Prefs, Snapshot } from '../types'
 
 // The dashboard is a view over the `conductor` CLI (github.com/TCYTseven/claude-conductor):
-// every few seconds it runs `conductor tick`, which reads each cmux pane, approves
+// every few seconds it runs `conductor tick`, which reads each session (cmux or tmux pane), approves
 // prompts its policy calls safe, and checks/merges the PRs live sessions shipped.
 //
 // It draws as a full-width block in the conversation (`$.ui.place`), not a side pane:
@@ -120,6 +120,8 @@ async function tick($: EngineInterface, forcePrs = false) {
       panes: data.panes ?? [],
       prs: data.prs ?? [],
       pr_scan_at: data.pr_scan_at ?? null,
+      backend: data.backend,
+      can_type: data.can_type,
     }
     await update($, snap, () => next)
     for (const ev of data.events ?? []) {
@@ -258,7 +260,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'open_dashboard',
       description:
-        'Open the Conductor dashboard in the conversation. It shows every Claude Code session in cmux and what each is doing, approves permission prompts its safety policy calls safe, shows the ones that need the user, and merges the pull requests live sessions shipped once their checks pass. Call this when the user asks to open conductor, the dashboard, or to see/watch all their sessions.',
+        'Open the Conductor dashboard in the conversation. It shows every running Claude Code session and what each is doing, approves permission prompts its safety policy calls safe, shows the ones that need the user, and merges the pull requests live sessions shipped once their checks pass. Call this when the user asks to open conductor, the dashboard, or to see/watch all their sessions.',
       inputSchema: { type: 'object', properties: {} },
       isDeferred: false,
     })
@@ -495,7 +497,10 @@ export const register: Register = on => {
             <Text dimColor>  click one to jump to it</Text>
           </Text>
           {cards.length === 0 && (
-            <Text dimColor>{data ? 'No other sessions open in cmux yet.' : 'Looking…'}</Text>
+            <Text dimColor>{data ? 'No other Claude Code sessions running yet.' : 'Looking…'}</Text>
+          )}
+          {data?.can_type === false && (
+            <Text dimColor>Watch-only: run your sessions in cmux or tmux to let Conductor answer prompts and message them.</Text>
           )}
           <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
             {cards.map(p => {

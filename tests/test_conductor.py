@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import time as _time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -281,6 +282,55 @@ class AutoCommitTests(unittest.TestCase):
         self.assertTrue(c.has_draft([rule, "❯ yes merge this", rule]))
         self.assertFalse(c.has_draft([rule, '❯ Try "create a util logging.py that…"', rule]))
         self.assertFalse(c.has_draft([rule, "❯ ", rule]))
+
+
+class BackendTests(unittest.TestCase):
+    def test_spots_interactive_claude_processes(self):
+        self.assertTrue(c.is_claude("claude"))
+        self.assertTrue(c.is_claude("claude --resume abc"))
+        self.assertTrue(c.is_claude("/Users/me/.local/share/claude/versions/2.1.0"))
+        self.assertTrue(c.is_claude("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"))
+        self.assertFalse(c.is_claude("claude -p 'do it'"))
+        self.assertFalse(c.is_claude("/Applications/Claude.app/Contents/MacOS/Claude"))
+        self.assertFalse(c.is_claude("python3 /home/me/bin/conductor ls"))
+
+    def test_forced_backend(self):
+        old_env, old = os.environ.get("CONDUCTOR_BACKEND"), c._backend
+        try:
+            c._backend = None
+            os.environ["CONDUCTOR_BACKEND"] = "none"
+            self.assertEqual(c.backend(), "none")
+            self.assertFalse(c.can_type())
+        finally:
+            c._backend = old
+            if old_env is None:
+                os.environ.pop("CONDUCTOR_BACKEND", None)
+            else:
+                os.environ["CONDUCTOR_BACKEND"] = old_env
+
+    def _state(self, lines, age):
+        d = _transcript(lines, name="sid3")
+        f = d / "proj" / "sid3.jsonl"
+        t = _time.time() - age
+        os.utime(f, (t, t))
+        old, c.CLAUDE_PROJECTS = c.CLAUDE_PROJECTS, d
+        try:
+            return c.transcript_state("sid3")
+        finally:
+            c.CLAUDE_PROJECTS = old
+
+    def test_state_from_transcript(self):
+        reply = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}
+        tool = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "npm test"}}]}}
+        self.assertEqual(self._state([_said("hi"), reply], age=60)["state"], "idle")
+        self.assertEqual(self._state([_said("hi"), reply], age=0)["state"], "busy")
+        self.assertEqual(self._state([_said("hi")], age=60)["state"], "busy")
+        waiting = self._state([_said("hi"), tool], age=60)
+        self.assertEqual(waiting["state"], "busy")
+        self.assertIn("permission", waiting["note"])
+        self.assertEqual(self._state([_said("hi"), tool, _said("[Request interrupted by user]")], age=60)["state"],
+                         "idle")
 
 
 if __name__ == "__main__":

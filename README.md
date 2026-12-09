@@ -28,7 +28,19 @@ Then, inside Claude Code:
 /plugin install conductor --marketplace TCYTseven/claude-conductor
 ```
 
-You need macOS or Linux, Python 3.9+, and [cmux](https://cmux.dev).
+You need macOS or Linux and Python 3.9+.
+
+### cmux, tmux, or neither
+
+Conductor works with whatever you run your sessions in:
+
+| You run sessions in | What conductor can do |
+|---|---|
+| [cmux](https://cmux.dev) | Everything |
+| tmux | Everything |
+| Plain terminal tabs | Watch-only: see every session and what it's doing, merge its PRs, revive closed ones. It can't answer prompts or type into sessions. |
+
+It picks cmux, then tmux, then watch-only. To force one, set `CONDUCTOR_BACKEND=cmux`, `tmux` or `none`.
 
 ## What it does
 

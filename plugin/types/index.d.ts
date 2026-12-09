@@ -26,6 +26,9 @@ export type Snapshot = {
   panes: Pane[]
   prs: PullRequest[]
   pr_scan_at: string | null
+  // How conductor reaches the sessions: cmux, tmux, or none (watch-only, no typing)
+  backend?: 'cmux' | 'tmux' | 'none'
+  can_type?: boolean
   error?: string
 }
 
