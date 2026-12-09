@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { FeedItem, Filter, Pane, PullRequest, Prefs, Snapshot } from '../types'
 
 // The dashboard is a view over the `conductor` CLI (github.com/TCYTseven/claude-conductor):
-// every few seconds it runs `conductor tick`, which reads each session (cmux or tmux pane), approves
+// every few seconds it runs `conductor tick`, which reads each session (through cmux, tmux, iTerm2 or Terminal.app), approves
 // prompts its policy calls safe, and checks/merges the PRs live sessions shipped.
 //
 // It draws as a full-width block in the conversation (`$.ui.place`), not a side pane:
@@ -500,7 +500,7 @@ export const register: Register = on => {
             <Text dimColor>{data ? 'No other Claude Code sessions running yet.' : 'Looking…'}</Text>
           )}
           {data?.can_type === false && (
-            <Text dimColor>Watch-only: run your sessions in cmux or tmux to let Conductor answer prompts and message them.</Text>
+            <Text dimColor>Some sessions are watch-only. Run them in cmux, tmux, iTerm2 or Terminal.app to let Conductor answer their prompts and message them.</Text>
           )}
           <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
             {cards.map(p => {

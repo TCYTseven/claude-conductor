@@ -1,6 +1,6 @@
 {
   "name": "conductor",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A live dashboard of your other Claude Code sessions (/conductor-dashboard): approves safe prompts, shows what needs you, and merges the PRs your sessions ship once checks pass, and can auto-commit finished work to a PR.",
   "types": "./types/index.d.ts",
   "author": {

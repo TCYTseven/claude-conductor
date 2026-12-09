@@ -295,18 +295,78 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(c.is_claude("python3 /home/me/bin/conductor ls"))
 
     def test_forced_backend(self):
-        old_env, old = os.environ.get("CONDUCTOR_BACKEND"), c._backend
+        old = os.environ.get("CONDUCTOR_BACKEND")
         try:
-            c._backend = None
+            os.environ["CONDUCTOR_BACKEND"] = "mac,tmux"
+            self.assertEqual(c.forced(), {"iterm", "terminal", "tmux"})
             os.environ["CONDUCTOR_BACKEND"] = "none"
-            self.assertEqual(c.backend(), "none")
-            self.assertFalse(c.can_type())
+            self.assertFalse(c.available("tmux"))
+            os.environ.pop("CONDUCTOR_BACKEND")
+            self.assertIsNone(c.forced())
         finally:
-            c._backend = old
-            if old_env is None:
-                os.environ.pop("CONDUCTOR_BACKEND", None)
-            else:
-                os.environ["CONDUCTOR_BACKEND"] = old_env
+            if old is not None:
+                os.environ["CONDUCTOR_BACKEND"] = old
+
+    def test_which_way_in(self):
+        self.assertEqual(c.via_of("surface:3"), "cmux")
+        self.assertEqual(c.via_of("%12"), "tmux")
+        self.assertEqual(c.via_of("iterm:ABC-123"), "iterm")
+        self.assertEqual(c.via_of({"surface": "term:4021/2"}), "terminal")
+        self.assertEqual(c.via_of("pid:88"), "none")
+        self.assertFalse(c.can_type("pid:88"))
+
+    def test_tty_names_match_across_ps_and_applescript(self):
+        self.assertEqual(c.norm_tty("/dev/ttys003"), "ttys003")
+        self.assertEqual(c.norm_tty("s003"), "ttys003")
+        self.assertEqual(c.norm_tty("ttys003"), "ttys003")
+        self.assertEqual(c.norm_tty("??"), "")
+
+    def test_finds_claude_in_terminal_tabs_by_tty(self):
+        procs = {100: (1, "-zsh", "ttys001"), 101: (100, "claude", "ttys001"),
+                 200: (1, "-zsh", "ttys002"), 300: (1, "claude --resume x", "ttys003")}
+        listing = "4021\t1\t/dev/ttys001\tapi work\n4021\t2\t/dev/ttys002\t\n77\t1\t/dev/ttys003\tme\n"
+        old_osa, old_rec = c.osa, c.session_record
+        c.osa = lambda *a, **k: listing
+        c.session_record = lambda pid: {"sessionId": "sid-%d" % pid, "cwd": "/tmp", "name": ""}
+        try:
+            panes = c._terminal_panes(procs, me=300, taken=set())
+        finally:
+            c.osa, c.session_record = old_osa, old_rec
+        self.assertEqual([(p["surface"], p["pid"], p["self"]) for p in panes],
+                         [("term:4021/1", 101, False), ("term:77/1", 300, True)])
+        self.assertEqual(panes[0]["session_id"], "sid-101")
+
+    def test_terminal_app_answers_with_enter_or_a_number(self):
+        screen = bash_prompt("npm test")
+        p = dict(c.parse_screen(screen), surface="term:1/1")
+        self.assertEqual(p["selected"], 1)
+        sent = []
+        old_read, old_term = c.read_pane, c._terminal
+        c.read_pane = lambda *a, **k: screen
+        c._terminal = lambda surface, what, text="", check=True: sent.append((what, text))
+        try:
+            self.assertTrue(c.answer(p, "yes")[0])
+            self.assertTrue(c.answer(p, "no")[0])
+            self.assertFalse(c.answer(p, "always")[0])
+            c.read_pane = lambda *a, **k: screen.replace("npm test", "npm run build")
+            ok, why = c.answer(p, "yes")
+            self.assertFalse(ok)
+            self.assertIn("changed", why)
+        finally:
+            c.read_pane, c._terminal = old_read, old_term
+        self.assertEqual(sent, [("type", ""), ("type", "3")])
+
+    def test_unhighlighted_yes_is_not_pressed_in_terminal_app(self):
+        screen = bash_prompt("npm test").replace(" ❯ 1. Yes", "   1. Yes").replace(
+            "   2. Yes, and", " ❯ 2. Yes, and")
+        p = dict(c.parse_screen(screen), surface="term:1/1")
+        old_read, old_term = c.read_pane, c._terminal
+        c.read_pane = lambda *a, **k: screen
+        c._terminal = lambda *a, **k: self.fail("typed into the terminal")
+        try:
+            self.assertFalse(c.answer(p, "yes")[0])
+        finally:
+            c.read_pane, c._terminal = old_read, old_term
 
     def _state(self, lines, age):
         d = _transcript(lines, name="sid3")
