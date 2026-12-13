@@ -177,6 +177,7 @@ RULE_RE = re.compile(r"^[\s─━═╌┄-]{8,}$")
 QUESTION_RE = re.compile(r"\bDo you want to\b.*\?|\bAllow\b.*\?$|\bProceed\?$")
 OPTION_RE = re.compile(r"^(?:❯|>)?\s*(\d)\.\s+(.*)$")
 SHELL_PROMPT_RE = re.compile(r"[%$#❯]\s*$")
+SPINNER_RE = re.compile(r"^[✻✶✳✢·✽*]\s+[A-Z][a-z]+…", re.M)
 CLAUDE_FOOTER_MARKERS = ("⏵⏵", "⏸", "? for shortcuts", "esc to interrupt", "mode on", "accept edits",
                          "bypass permissions")
 
@@ -281,7 +282,10 @@ def parse_screen(text):
                 "selected": selected,
             }
 
-    if "esc to interrupt" in footer or re.search(r"^[✻✶✳✢·✽*]\s+\S+….*\(", footer, re.M):
+    # The spinner ("✻ Thinking… (12s · esc to interrupt)") sits above the input box, and a
+    # todo list under it can push it well up from the bottom, so look past the footer.
+    near = "\n".join(lines[-30:])
+    if "esc to interrupt" in near or SPINNER_RE.search(near):
         return {"state": "busy"}
     if any(m in footer for m in CLAUDE_FOOTER_MARKERS) or input_box(lines[-12:]):
         return {"state": "idle", "draft": has_draft(lines)}
@@ -1104,8 +1108,14 @@ end run""" % TERMINAL_ID, line)
 
 # Without a terminal: state and a readable tail from the transcript ---------------
 
-TRANSCRIPT_IDLE_SECONDS = 4
+TRANSCRIPT_IDLE_SECONDS = 20  # only for transcripts that don't record a stop reason
 TRANSCRIPT_WAITING_SECONDS = 20
+TURN_OVER = ("end_turn", "stop_sequence", "max_tokens", "refusal")
+
+# A session must read idle this long, and still be idle a moment before typing, before
+# conductor types anything into it on its own. One idle reading can be a gap between
+# a thinking block and the tool call that follows it.
+IDLE_SETTLE_SECONDS = 10
 
 
 def _tail_entries(session_id, tail_bytes=262144):
@@ -1139,9 +1149,17 @@ def transcript_state(session_id):
     last = entries[-1]
     blocks = [b for b in _blocks(last) if isinstance(b, dict)]
     if last["type"] == "assistant":
-        if any(b.get("type") == "tool_use" for b in blocks):
+        # Claude Code writes each block of a reply as its own entry, all carrying the
+        # reply's stop reason: "tool_use" means more is coming even if this entry is
+        # thinking or text.
+        stop = (last.get("message") or {}).get("stop_reason")
+        if any(b.get("type") == "tool_use" for b in blocks) or stop == "tool_use":
             if age is not None and age > TRANSCRIPT_WAITING_SECONDS:
                 return {"state": "busy", "note": "running a tool, or waiting on a permission prompt"}
+            return {"state": "busy"}
+        if stop in TURN_OVER:
+            return {"state": "idle", "draft": False}
+        if blocks and all(b.get("type") in ("thinking", "redacted_thinking") for b in blocks):
             return {"state": "busy"}
         if age is not None and age > TRANSCRIPT_IDLE_SECONDS:
             return {"state": "idle", "draft": False}
@@ -1196,6 +1214,47 @@ def describe(p):
         info = parse_screen(read_pane(p["surface"]))
     p.update(info)
     return p
+
+
+def _idle_key(p):
+    return p.get("session_id") or p.get("surface")
+
+
+def track_idle(panes, now=None):
+    """Note how long each pane has read idle (kept across runs), as p["idle_for"]."""
+    now = now if now is not None else time.time()
+    state = load_state()
+    since, kept = state.get("idle_since", {}), {}
+    for p in panes:
+        if p.get("state") == "idle":
+            kept[_idle_key(p)] = since.get(_idle_key(p), now)
+            p["idle_for"] = now - kept[_idle_key(p)]
+    state = load_state()
+    state["idle_since"] = kept
+    save_state(state)
+    return panes
+
+
+def settle(panes):
+    """For one-shot commands: if an idle pane hasn't been idle for long, wait out the rest
+    and read every pane again, so a pause mid-turn isn't taken for a finished turn."""
+    track_idle(panes)
+    short_ones = [p for p in panes if p.get("state") == "idle" and p.get("idle_for", 0) < IDLE_SETTLE_SECONDS]
+    if short_ones:
+        time.sleep(IDLE_SETTLE_SECONDS - min(p.get("idle_for", 0) for p in short_ones))
+        panes = track_idle([describe(dict(p)) for p in panes])
+    return panes
+
+
+def ready_for_message(p):
+    """True if conductor may type into this session on its own: it has read idle for
+    IDLE_SETTLE_SECONDS, has no draft, and is still idle when read once more now."""
+    if p.get("self") or p.get("state") != "idle" or p.get("draft") or not can_type(p):
+        return False
+    if p.get("idle_for", 0) < IDLE_SETTLE_SECONDS:
+        return False
+    again = describe(dict(p))
+    return again.get("state") == "idle" and not again.get("draft")
 
 
 # --------------------------------------------------------------------------
@@ -1298,6 +1357,9 @@ def cmd_send(args):
             "Approve or deny first, or pass --force." % p["n"])
     if p["state"] == "shell" and not args.force:
         die("pane %d is a plain shell, not Claude; typing would run a shell command. Pass --force to do it anyway." % p["n"])
+    if p["state"] == "busy" and not (args.queue or args.force):
+        die("pane %d is still working on its turn. Run `conductor wait %d` and read its answer before "
+            "following up, or pass --queue to have Claude pick this up mid-turn." % (p["n"], p["n"]))
     type_text(p["surface"], text)
     audit("send", p["surface"], short(text, 200))
     note = " (it's busy, so Claude will queue this)" if p["state"] == "busy" else ""
@@ -1305,19 +1367,52 @@ def cmd_send(args):
     return EXIT_OK
 
 
+def cmd_wait(args):
+    """Block until a session has finished its turn: idle (or on a prompt) and staying that way."""
+    p = resolve(args.target)
+    deadline = time.time() + args.timeout
+    idle_since = None
+    while True:
+        p = describe(p)
+        if p["state"] == "prompt":
+            print("%d %s is waiting on a permission prompt" % (p["n"], p["surface"]))
+            return EXIT_NEEDS_YOU
+        if p["state"] in ("idle", "shell"):
+            idle_since = idle_since or time.time()
+            if time.time() - idle_since >= args.settle:
+                print("%d %s finished its turn (%s)" % (p["n"], p["surface"], p["state"]))
+                return EXIT_OK
+        else:
+            idle_since = None
+        if time.time() >= deadline:
+            print("%d %s is still %s after %ds" % (p["n"], p["surface"], p["state"], args.timeout))
+            return EXIT_ERROR
+        time.sleep(2)
+
+
 def cmd_watch(args):
     policy = load_policy()
     seen = {}
     last_state = {}
+    idle_since = {}
     while True:
         needs_you = []
         for p in list_panes():
             p = describe(p)
+            # "busy" until DONE is printed; then "idle". DONE waits until the pane has
+            # read idle for IDLE_SETTLE_SECONDS, so a pause mid-turn doesn't count.
             prev = last_state.get(p["surface"])
-            last_state[p["surface"]] = p["state"]
-            if p["state"] != "prompt":
-                if prev == "busy" and p["state"] == "idle":
+            if p["state"] == "busy":
+                last_state[p["surface"]] = "busy"
+                idle_since.pop(p["surface"], None)
+            elif p["state"] == "idle" and prev == "busy":
+                since = idle_since.setdefault(p["surface"], time.time())
+                if time.time() - since >= IDLE_SETTLE_SECONDS:
+                    last_state[p["surface"]] = "idle"
                     print("DONE      %d %s %s finished and is waiting" % (p["n"], p["surface"], short(p["title"], 40)), flush=True)
+            elif p["state"] != "idle":
+                last_state[p["surface"]] = p["state"]
+            if p["state"] != "prompt":
                 continue
             fp = hashlib.sha1((p["surface"] + p["question"] + "\n".join(p["body"])).encode()).hexdigest()
             decision, reason = classify(p, policy, allow_edits=args.allow_edits)
@@ -1702,8 +1797,7 @@ def scan_prs(panes, policy, do_merge=False, do_notify=False, events=None):
                 history[key] = {"final": True, "row": row, "at": time.time()}
         elif action == "fix" and do_notify:
             fp = "%s@%s" % (key, pr.get("headRefOid", ""))
-            if can_type(owner) and notified.get(fp) != reason and owner.get("state") == "idle" and \
-                    not owner.get("self") and not owner.get("draft"):
+            if notified.get(fp) != reason and ready_for_message(owner):
                 msg = ("Your PR %s (%s) can't merge yet: %s. Please fix it and push. Conductor merges it "
                        "automatically once checks pass and there are no conflicts.") % (
                     pr.get("url", key), pr.get("title", ""), reason)
@@ -1724,6 +1818,7 @@ def scan_prs(panes, policy, do_merge=False, do_notify=False, events=None):
 def cmd_prs(args):
     policy = load_policy()
     panes = [describe(p) for p in list_panes(include_self=True)]
+    panes = settle(panes) if args.notify else track_idle(panes)
     rows = scan_prs(panes, policy, do_merge=args.merge, do_notify=args.notify)
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -1859,7 +1954,7 @@ def scan_uncommitted(panes, events, do_nudge=True):
             row["action"] = "asked"
         else:
             row["action"] = "ask"
-            if do_nudge and can_type(p):
+            if do_nudge and ready_for_message(p):
                 name = Path(root).name
                 msg = COMMIT_NUDGE.format(repo=name, n=len(paths), s="" if len(paths) == 1 else "s")
                 type_text(p["surface"], msg, check=False)
@@ -1879,6 +1974,7 @@ def scan_uncommitted(panes, events, do_nudge=True):
 
 def cmd_commits(args):
     panes = [describe(p) for p in list_panes()]
+    panes = settle(panes) if args.nudge else track_idle(panes)
     rows = scan_uncommitted(panes, [], do_nudge=args.nudge)
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -1927,6 +2023,7 @@ def cmd_tick(args):
                 item.update(state="busy", decision="approved")
         panes.append(item)
         owners.append(item)
+    track_idle(owners)
 
     if commit_on:
         scan_uncommitted(panes, events)
@@ -2000,7 +2097,16 @@ def main(argv=None):
     s.add_argument("target")
     s.add_argument("text", help="the message, or - to read stdin")
     s.add_argument("--force", action="store_true")
+    s.add_argument("--queue", action="store_true",
+                   help="send even while the session is mid-turn (Claude picks it up as it goes)")
     s.set_defaults(fn=cmd_send)
+
+    s = sub.add_parser("wait", help="wait until a session finishes its turn")
+    s.add_argument("target")
+    s.add_argument("--timeout", type=int, default=600, help="give up after this many seconds")
+    s.add_argument("--settle", type=float, default=IDLE_SETTLE_SECONDS,
+                   help="seconds it must stay idle to count as finished")
+    s.set_defaults(fn=cmd_wait)
 
     s = sub.add_parser("watch", help="watch every pane for prompts and finished work")
     s.add_argument("--once", action="store_true", help="scan once; exit 3 if anything needs you")

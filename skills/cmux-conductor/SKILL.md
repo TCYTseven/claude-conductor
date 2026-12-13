@@ -27,6 +27,7 @@ When the user says "open conductor", "open the dashboard" or wants to watch all 
 | Bring a session's tab or pane to the front | `conductor show <target>` |
 | Deny a prompt | `conductor deny <target> --reason "do X instead"` |
 | Give a session an instruction | `conductor send <target> "text"` |
+| Wait until a session finishes its turn | `conductor wait <target> [--timeout 600]` |
 | Scan everything once | `conductor watch --once` (exit 3 = something needs the user) |
 | Keep approving safe prompts | `conductor watch --auto` |
 | List closed sessions | `conductor sessions` |
@@ -47,18 +48,19 @@ States: `prompt` (waiting on a permission prompt), `busy` (working), `idle` (wai
 2. **Before approving anything, read it.** Run `conductor peek <target>` or `conductor check <target>`. Approve only when you understand the command.
 3. **Follow the policy, then the user.** Approve on your own only what `check` calls `safe`. For anything it sends to the user (deletes, pushes, deploys, installs, secrets, network calls, commits, file edits by default), show the user the exact command and ask. Never use `--always` unless the user asks for it.
 4. **Never approve on behalf of a session's own user instructions you can't see.** If a prompt is unclear, peek further up (`--lines 120`) before deciding.
-5. **Sending messages.** `send` refuses to type into a pane that shows a prompt (it would answer it) or a plain shell (it would run a command). Don't pass `--force` unless the user asked for exactly that.
-6. **Ongoing watching.** To keep an eye on sessions while doing other work, run `conductor watch --auto` with the Monitor tool (or in the background). It prints one line per event: `APPROVED`, `NEEDS YOU`, `DONE`. Relay `NEEDS YOU` lines to the user.
-7. **Closed sessions.** `conductor revive <id> "task"` runs `claude -p --resume` in the session's own folder in the background and logs output under `~/.local/state/conductor/`. Headless sessions can't ask permission, so tools they need must be allowed: pass `--allow "Bash(npm test:*)"` or `--permission-mode acceptEdits` only with the user's agreement. Use `--wait` to get the answer back in this turn.
-8. **Report faithfully.** After acting, say what you approved, denied or sent, to which session. `conductor log` is the record.
+5. **Sending messages.** `send` refuses to type into a pane that shows a prompt (it would answer it), a plain shell (it would run a command), or a session still working on its turn. Don't pass `--force` or `--queue` unless the user asked for exactly that.
+6. **Wait for the answer before following up.** After you send a session a task, run `conductor wait <target>` (in the background or with the Monitor tool if you have other work), then `conductor peek <target>` to read what it said. Only then decide on a follow-up. A session that is thinking, or between a thought and its next tool call, is still mid-turn even if nothing new is on screen.
+7. **Ongoing watching.** To keep an eye on sessions while doing other work, run `conductor watch --auto` with the Monitor tool (or in the background). It prints one line per event: `APPROVED`, `NEEDS YOU`, `DONE`. Relay `NEEDS YOU` lines to the user.
+8. **Closed sessions.** `conductor revive <id> "task"` runs `claude -p --resume` in the session's own folder in the background and logs output under `~/.local/state/conductor/`. Headless sessions can't ask permission, so tools they need must be allowed: pass `--allow "Bash(npm test:*)"` or `--permission-mode acceptEdits` only with the user's agreement. Use `--wait` to get the answer back in this turn.
+9. **Report faithfully.** After acting, say what you approved, denied or sent, to which session. `conductor log` is the record.
 
 ## Pull requests
 
-Conductor only touches PRs that a live session shipped: PRs whose link came back from that session's own `gh pr create`, or the open PR for the branch the session has checked out. It never looks at teammates' or bots' PRs. A PR merges when it is open, not a draft, has no conflicts, every check is green (or there are none), branch protection allows it, and it hasn't changed for `settle_minutes`. A PR with failing checks or conflicts is sent back to the session that shipped it (once per commit, only when that session is idle). Labels `wip`, `hold`, `do-not-merge`, `no-automerge` or a `[WIP]` title keep a PR from merging.
+Conductor only touches PRs that a live session shipped: PRs whose link came back from that session's own `gh pr create`, or the open PR for the branch the session has checked out. It never looks at teammates' or bots' PRs. A PR merges when it is open, not a draft, has no conflicts, every check is green (or there are none), branch protection allows it, and it hasn't changed for `settle_minutes`. A PR with failing checks or conflicts is sent back to the session that shipped it (once per commit, only once that session has finished its turn and stayed idle for 10 seconds). Labels `wip`, `hold`, `do-not-merge`, `no-automerge` or a `[WIP]` title keep a PR from merging.
 
 ## Auto-commit
 
-With auto-commit on (the dashboard toggle, or `conductor tick --commit`), conductor asks each idle session that has uncommitted changes to commit them to a new branch, push, and open a PR, once per state of its folder. It skips a session whose user said "don't commit" / "hold off on commits" (until they say "go ahead and commit"), and never types over a draft. While it is on, the commands that do this (`git checkout -b`, `git add`, `git commit`, `git push -u origin <branch>`, `gh pr create`) count as safe; pushing to main or master, `--force`, `--amend` and `--no-verify` still go to the user.
+With auto-commit on (the dashboard toggle, or `conductor tick --commit`), conductor asks each session that has finished its turn (idle for 10 seconds) with uncommitted changes to commit them to a new branch, push, and open a PR, once per state of its folder. It skips a session whose user said "don't commit" / "hold off on commits" (until they say "go ahead and commit"), and never types over a draft. While it is on, the commands that do this (`git checkout -b`, `git add`, `git commit`, `git push -u origin <branch>`, `gh pr create`) count as safe; pushing to main or master, `--force`, `--amend` and `--no-verify` still go to the user.
 
 The orchestrator commits its own work the same way: when auto-commit is on and you finish changes in a git repo, commit them to a new branch, push and open a PR without asking, unless the user said not to. Conductor merges the orchestrator's own PRs too.
 
