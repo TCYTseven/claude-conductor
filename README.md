@@ -75,6 +75,7 @@ $ conductor ls
 | `conductor peek <t>` | Print a session's screen |
 | `conductor approve <t>` / `deny <t>` | Answer its prompt |
 | `conductor send <t> "…"` | Give it an instruction |
+| `conductor wait <t>` | Wait until it finishes its turn |
 | `conductor watch --auto` | Keep approving safe prompts |
 | `conductor prs --merge` | Merge PRs your sessions shipped |
 | `conductor commits --nudge` | Ask idle sessions to commit their work to a PR |
@@ -86,6 +87,7 @@ Run `conductor --help` for the rest.
 ## Safety
 
 - Only commands on the safe list are approved automatically. Pushes, deletes, commits, installs, deploys, secrets and file edits always go to you.
+- Conductor only types into a session on its own (a failing PR, a commit reminder) once it has finished its turn and stayed idle for 10 seconds, so it never interrupts one that is still thinking.
 - Only PRs your own sessions opened are merged. Labels like `wip` or `hold` block a merge.
 - Every action is logged to `~/.local/state/conductor/audit.log`.
 

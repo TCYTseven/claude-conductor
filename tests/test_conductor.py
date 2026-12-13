@@ -81,6 +81,29 @@ class ParseTests(unittest.TestCase):
     def test_busy(self):
         self.assertEqual(c.parse_screen(BUSY)["state"], "busy")
 
+    def test_busy_with_todo_list_under_the_spinner(self):
+        screen = "\n".join([
+            "⏺ Reading the code",
+            "✶ Thinking… (12s · ↑ 1.2k tokens · esc to interrupt)",
+            "  ⎿  ☐ Find where idle is decided",
+        ] + ["     ☐ Step %d" % i for i in range(10)] + [
+            "─" * 60,
+            "❯ ",
+            "─" * 60,
+            "  ⏵⏵ auto mode on (shift+tab to cycle)",
+        ])
+        self.assertEqual(c.parse_screen(screen)["state"], "busy")
+
+    def test_busy_before_the_spinner_shows_stats(self):
+        screen = "\n".join(["> do the thing", "", "✻ Thinking…", "", "─" * 60, "❯ ", "─" * 60,
+                            "  ? for shortcuts"])
+        self.assertEqual(c.parse_screen(screen)["state"], "busy")
+
+    def test_finished_spinner_line_is_idle(self):
+        screen = "\n".join(["⏺ Done.", "", "✻ Worked for 3m 9s", "", "─" * 60, "❯ ", "─" * 60,
+                            "  ? for shortcuts"])
+        self.assertEqual(c.parse_screen(screen)["state"], "idle")
+
     def test_shell(self):
         self.assertEqual(c.parse_screen("Last login: Mon\nme@mac proj % ")["state"], "shell")
 
@@ -391,6 +414,63 @@ class BackendTests(unittest.TestCase):
         self.assertIn("permission", waiting["note"])
         self.assertEqual(self._state([_said("hi"), tool, _said("[Request interrupted by user]")], age=60)["state"],
                          "idle")
+
+
+    def test_mid_turn_pauses_are_not_idle(self):
+        def entry(block, stop):
+            return {"type": "assistant", "message": {"content": [block], "stop_reason": stop}}
+        thinking = {"type": "thinking", "thinking": "hmm"}
+        text = {"type": "text", "text": "Let me look."}
+        # Thinking for a long time, with or without a stop reason recorded.
+        self.assertEqual(self._state([_said("hi"), entry(thinking, None)], age=60)["state"], "busy")
+        self.assertEqual(self._state([_said("hi"), entry(thinking, "tool_use")], age=60)["state"], "busy")
+        # Text that a tool call follows.
+        self.assertEqual(self._state([_said("hi"), entry(text, "tool_use")], age=60)["state"], "busy")
+        # A finished reply reads idle straight away.
+        self.assertEqual(self._state([_said("hi"), entry(text, "end_turn")], age=0)["state"], "idle")
+
+
+class SettleTests(unittest.TestCase):
+    def setUp(self):
+        self._describe = c.describe
+        self.now_state = "idle"
+        c.describe = lambda p: dict(p, state=self.now_state)
+
+    def tearDown(self):
+        c.describe = self._describe
+
+    def test_waits_for_the_turn_to_settle(self):
+        p = {"surface": "%1", "state": "idle", "idle_for": 2}
+        self.assertFalse(c.ready_for_message(p))
+        p["idle_for"] = c.IDLE_SETTLE_SECONDS + 1
+        self.assertTrue(c.ready_for_message(p))
+
+    def test_rechecks_right_before_typing(self):
+        p = {"surface": "%1", "state": "idle", "idle_for": 60}
+        self.now_state = "busy"
+        self.assertFalse(c.ready_for_message(p))
+
+    def test_never_a_draft_self_or_unreachable(self):
+        base = {"surface": "%1", "state": "idle", "idle_for": 60}
+        self.assertFalse(c.ready_for_message(dict(base, draft=True)))
+        self.assertFalse(c.ready_for_message(dict(base, self=True)))
+        self.assertFalse(c.ready_for_message(dict(base, surface="pid:12")))
+
+    def test_idle_time_is_kept_across_ticks(self):
+        old_load, old_save = c.load_state, c.save_state
+        store = {}
+        c.load_state = lambda: dict(store)
+        c.save_state = lambda st: (store.clear(), store.update(st))
+        try:
+            first = c.track_idle([{"surface": "%1", "state": "idle"}], now=100)
+            self.assertEqual(first[0]["idle_for"], 0)
+            later = c.track_idle([{"surface": "%1", "state": "idle"}], now=112)
+            self.assertEqual(later[0]["idle_for"], 12)
+            c.track_idle([{"surface": "%1", "state": "busy"}], now=113)
+            again = c.track_idle([{"surface": "%1", "state": "idle"}], now=114)
+            self.assertEqual(again[0]["idle_for"], 0)
+        finally:
+            c.load_state, c.save_state = old_load, old_save
 
 
 if __name__ == "__main__":
